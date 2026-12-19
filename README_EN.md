@@ -102,6 +102,7 @@ docs/latency.md            latency measurements and method (English: latency_EN.
 ```bash
 sudo useradd -m qqfront && sudo -iu qqfront
 git clone https://github.com/<you>/qq-muse-relay.git ~/qq-muse-relay
+chmod +x ~/qq-muse-relay/tools/*.sh ~/qq-muse-relay/muse_side/*.sh   # files pushed via API carry no exec bit
 FRONT_HOME=~/messaging-front ~/qq-muse-relay/tools/setup-qq-env.sh   # writes qq-bot.env (0600)
 exit
 sudo cp ~qqfront/qq-muse-relay/systemd/qq-front.service /etc/systemd/system/

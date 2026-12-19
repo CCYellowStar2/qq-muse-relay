@@ -101,6 +101,7 @@ docs/latency.md            延迟实测与分段方法（英文版 latency_EN.md
 ```bash
 sudo useradd -m qqfront && sudo -iu qqfront
 git clone https://github.com/<you>/qq-muse-relay.git ~/qq-muse-relay
+chmod +x ~/qq-muse-relay/tools/*.sh ~/qq-muse-relay/muse_side/*.sh   # API 推送的文件不带执行权限
 FRONT_HOME=~/messaging-front ~/qq-muse-relay/tools/setup-qq-env.sh   # 写 qq-bot.env（0600）
 exit
 sudo cp ~qqfront/qq-muse-relay/systemd/qq-front.service /etc/systemd/system/
