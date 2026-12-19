@@ -316,6 +316,14 @@ class ShellTemplateTests(unittest.TestCase):
         tlog = self._run_watch([(-100, "ack key=K1")])
         self.assertNotIn("recycle", tlog)
 
+    def test_watch_no_recycle_with_recent_relay_read(self):
+        # 2026-12-20 04:20 audit: relay_read (the generation-handoff
+        # round's first activity marker) was missing from the
+        # liveness list, so a handoff round doing >180 s of work
+        # after relay_read could be recycled mid-work.
+        tlog = self._run_watch([(-100, "relay_read key=K1")])
+        self.assertNotIn("recycle", tlog)
+
     def test_watch_recycles_dead_claim(self):
         tlog = self._run_watch([(-600, "gen_start")])
         self.assertIn("recycle", tlog)

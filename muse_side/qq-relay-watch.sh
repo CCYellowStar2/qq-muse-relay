@@ -107,10 +107,13 @@ if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
   # use the 360 s escalation threshold, not the 90 s dead-cycle one.
   # gen_wait_video counts too (2026-12-20 03:50: a worker waiting on
   # the video builder wrote gen_wait_video but no gen_start/ack for
-  # >180 s and got recycled mid-generation). Any worker activity in
-  # the timing log is a liveness signal.
+  # >180 s and got recycled mid-generation). relay_read counts too
+  # (2026-12-20 04:20 audit: the handoff round's first activity
+  # marker was missing here, so a handoff round doing >180 s of
+  # QC/compression after relay_read could be recycled mid-work).
+  # Any worker activity in the timing log is a liveness signal.
   read -r last_gen last_ack <<EOF3
-$(awk '$2=="gen_start"||$2=="gen_wait_video"||$2=="frames_start"||$2=="frames_done"||$2=="media_wait"||$2=="media_wait_done"||$2=="send_call"||$2=="pushed"{g=$1} $2=="ack"{a=$1} END{printf "%d %d", g, a}' "$TIMING_LOG" 2>/dev/null)
+$(awk '$2=="gen_start"||$2=="gen_wait_video"||$2=="relay_read"||$2=="frames_start"||$2=="frames_done"||$2=="media_wait"||$2=="media_wait_done"||$2=="send_call"||$2=="pushed"{g=$1} $2=="ack"{a=$1} END{printf "%d %d", g, a}' "$TIMING_LOG" 2>/dev/null)
 EOF3
   alive_age=$(( $(date +%s) - (last_gen > last_ack ? last_gen : last_ack) ))
   [ "$alive_age" -lt 180 ] && stale_secs=360
