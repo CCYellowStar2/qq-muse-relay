@@ -1,0 +1,332 @@
+"""Offline tests for the muse_side templates (no Muse runtime, no ssh)."""
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import relay_common as rc  # noqa: E402
+
+
+def load(name):
+    path = os.path.join(ROOT, "muse_side", name)
+    spec = importlib.util.spec_from_file_location(
+        name.replace("-", "_").replace(".py", ""), path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+summary = load("qq-relay-burst-summary.py")
+send = load("qq-relay-send.py")
+
+
+def write_burst(d, key, sender="U1", texts=("hi",)):
+    burst = rc.make_burst(
+        channel="qq", idempotency_key=key, sender={"id": sender,
+                                                   "scope": "user"},
+        reply={"target": "user", "user_openid": sender, "msg_id": key,
+               "api_path": f"/v2/users/{sender}/messages"},
+        messages=[{"message_id": key, "kind": "text", "text": t}
+                  for t in texts])
+    path = os.path.join(d, rc.burst_filename("qq", key))
+    rc.atomic_write_json(path, burst)
+    return path
+
+
+class SummaryTests(unittest.TestCase):
+    def test_payload_carries_texts_sender_and_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = write_burst(d, "m1", texts=("你好", "在吗"))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                summary.main(["--pending", "1", p])
+            doc = json.loads(out.getvalue())
+            b = doc["bursts"][0]
+            self.assertEqual(b["texts"], ["你好", "在吗"])
+            self.assertEqual(b["sender_id"], "U1")
+            self.assertEqual(b["path"], os.path.abspath(p))
+            self.assertFalse(b["texts_truncated"])
+            self.assertNotIn("image_test_pending", doc)
+
+    def test_payload_carries_sender_name_and_mentions(self):
+        with tempfile.TemporaryDirectory() as d:
+            burst = rc.make_burst(
+                channel="qq", idempotency_key="n1",
+                sender={"id": "M1", "scope": "group",
+                        "username": "小明", "member_nickname": "明哥",
+                        "display_name": "明哥"},
+                reply={"target": "group", "group_openid": "G1",
+                       "msg_id": "n1",
+                       "api_path": "/v2/groups/G1/messages"},
+                messages=[{"message_id": "n1", "kind": "text",
+                           "text": "hi"}])
+            burst["mentions"] = [{"id": "M2", "display_name": "红姐"}]
+            p = os.path.join(d, rc.burst_filename("qq", "n1"))
+            rc.atomic_write_json(p, burst)
+            b = summary.summarize(p)
+            self.assertEqual(b["sender_name"], "明哥")
+            self.assertEqual(b["sender_username"], "小明")
+            self.assertEqual(b["mentions"][0]["display_name"], "红姐")
+
+    def test_truncation_and_bad_file(self):
+        texts, cut = summary.truncate_texts(["a" * 1500, "b" * 1500], 2000)
+        self.assertTrue(cut)
+        self.assertEqual(sum(len(t) for t in texts), 2000)
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "bad.json")
+            with open(bad, "w") as f:
+                f.write("{")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                summary.main([bad])
+            self.assertIn("summary_errors", json.loads(out.getvalue()))
+
+
+class ConversationLogTests(unittest.TestCase):
+    def burst(self, target, openid, texts):
+        reply = {"target": target, "msg_id": "m1"}
+        reply["group_openid" if target == "group" else "user_openid"] = openid
+        return {"reply": reply, "texts": list(texts)}
+
+    def test_user_and_group_scenes_stay_separate(self):
+        with tempfile.TemporaryDirectory() as d:
+            p1 = send.append_conversation(
+                self.burst("user", "U1", ["私聊话题"]), "私聊回复",
+                front_home=d)
+            p2 = send.append_conversation(
+                self.burst("group", "G1", ["群聊话题"]), "群聊回复",
+                front_home=d)
+            self.assertTrue(p1.endswith("user_U1.md"))
+            self.assertTrue(p2.endswith("group_G1.md"))
+            with open(p1, encoding="utf-8") as f:
+                dm = f.read()
+            with open(p2, encoding="utf-8") as f:
+                grp = f.read()
+            self.assertIn("私聊话题", dm)
+            self.assertIn("私聊回复", dm)
+            self.assertNotIn("群聊话题", dm)
+            self.assertIn("群聊话题", grp)
+            self.assertNotIn("私聊话题", grp)
+
+    def test_conversation_log_names_the_sender(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = self.burst("group", "G1", ["在吗"])
+            b["sender"] = {"id": "M1", "display_name": "明哥"}
+            p = send.append_conversation(b, "在的", front_home=d)
+            with open(p, encoding="utf-8") as f:
+                log = f.read()
+            self.assertIn("对方(明哥|M1)：在吗", log)
+
+    def test_merged_bursts_and_missing_scene(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = send.append_conversation(
+                self.burst("user", "U1", ["第一条"]), "合并回复",
+                extra_bursts=[self.burst("user", "U1", ["第二条"])],
+                front_home=d)
+            with open(p, encoding="utf-8") as f:
+                log = f.read()
+            self.assertIn("第一条 / 第二条", log)
+            self.assertIsNone(send.append_conversation(
+                {"reply": {}, "texts": ["x"]}, "y", front_home=d))
+
+
+class SendWrapperTests(unittest.TestCase):
+    def test_find_newer_same_sender_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            cur = write_burst(d, "m1", sender="U1")
+            write_burst(d, "m2", sender="OTHER")
+            self.assertIsNone(send.find_newer("U1", [cur], inbox_dir=d))
+            newer = write_burst(d, "m3", sender="U1")
+            self.assertEqual(send.find_newer("U1", [cur], inbox_dir=d),
+                             newer)
+
+    def test_find_newer_sees_processing_claimed_by_other_wake(self):
+        # 2026-12-18: a burst claimed into processing/ by a second
+        # wake was invisible to the inbox-only check and vanished
+        # unanswered. It must surface as NEWER so it gets merged.
+        with tempfile.TemporaryDirectory() as inbox, \
+                tempfile.TemporaryDirectory() as proc:
+            cur = write_burst(proc, "m1", sender="U1")
+            other = write_burst(proc, "m2", sender="U1")
+            write_burst(proc, "m3", sender="OTHER")
+            self.assertEqual(
+                send.find_newer("U1", [cur], inbox_dir=inbox,
+                                proc_dir=proc), other)
+            self.assertIsNone(
+                send.find_newer("U1", [cur, other], inbox_dir=inbox,
+                                proc_dir=proc))
+
+    def test_verify_settled_parses_runner_output(self):
+        class Runner:
+            def __init__(self, out, rc_=0):
+                self.out, self.rc, self.cmds = out, rc_, []
+
+            def ssh(self, cmd, timeout=None):
+                self.cmds.append(cmd)
+                return self.rc, self.out, ""
+        r = Runner(b"sent\n")
+        self.assertEqual(send.verify_settled("qq-m1-abc.json", 5, runner=r),
+                         "sent")
+        self.assertIn("/outbox/sent/qq-m1-abc.json", r.cmds[0])
+        self.assertEqual(send.verify_settled(
+            "qq-m1-abc.json", 5, runner=Runner(b"failed\n")), "failed")
+        self.assertEqual(send.verify_settled(
+            "qq-m1-abc.json", 5, runner=Runner(b"", 255)), "unverified")
+        with self.assertRaises(ValueError):
+            send.verify_settled("x'; rm -rf ~; '.json", 5, runner=r)
+
+
+class ShellTemplateTests(unittest.TestCase):
+    def test_shell_syntax(self):
+        for name in ("qq-relay-watch.sh", "qq-relay-warm-wait.sh"):
+            subprocess.run(["bash", "-n", os.path.join(ROOT, "muse_side",
+                                                       name)], check=True)
+
+    def _run_warm_wait(self, burst_age, timing_lines, wait=12):
+        import tempfile
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            inbox = os.path.join(td, "inbox")
+            proc = os.path.join(td, "processing")
+            front = os.path.join(td, "front")
+            for d in (inbox, proc, front):
+                os.makedirs(d)
+            now = _time.time()
+            burst = os.path.join(proc, "qq-testburst.json")
+            with open(burst, "w", encoding="utf-8") as f:
+                json.dump({"idempotency_key": "TESTKEY1",
+                           "texts": ["画一个没那么肥的"]}, f)
+            os.utime(burst, (now - burst_age, now - burst_age))
+            tlog = os.path.join(td, "timing.log")
+            with open(tlog, "w", encoding="utf-8") as f:
+                for off, kind in timing_lines:
+                    f.write(f"{now + off:.3f} {kind}\n")
+            env = dict(os.environ, RELAY_INBOX_DIR=inbox,
+                       RELAY_PROC_DIR=proc, RELAY_TIMING_LOG=tlog,
+                       QQ_RELAY_LOCAL="1", FRONT_HOME=front,
+                       QQ_MUSE_RELAY_DIR=ROOT)
+            r = subprocess.run(
+                ["bash", os.path.join(ROOT, "muse_side",
+                                      "qq-relay-warm-wait.sh"), str(wait)],
+                capture_output=True, text=True, env=env, timeout=40)
+            return r.stdout
+
+    def test_warm_wait_expedited_rescue_after_defer(self):
+        # 2026-12-19 race: claim orphaned by a defer must rescue in
+        # seconds, not after the 150 s stranded threshold.
+        out = self._run_warm_wait(30, [
+            (-120, "gen_start"),
+            (-22, "defer burst=OLDKEY reason=already_sent_parallel_worker"),
+        ])
+        self.assertIn("NEW_MESSAGES", out)
+        self.assertIn('"pending":1', out)
+
+    def test_warm_wait_no_expedite_while_generating(self):
+        out = self._run_warm_wait(30, [
+            (-22, "defer burst=OLDKEY reason=x"),
+            (-10, "gen_start"),
+        ])
+        self.assertIn("IDLE_TIMEOUT", out)
+
+    def test_warm_wait_re_rescue_when_rescue_yielded(self):
+        out = self._run_warm_wait(60, [
+            (-200, "gen_start"),
+            (-60, "rescue n=1"),
+        ])
+        self.assertIn("NEW_MESSAGES", out)
+
+    def test_warm_wait_rescue_silent_exit_orphan(self):
+        # 2026-12-19 second race: worker woken, claimed, then exited
+        # with no gen_start/ack/defer. Rescue at 30 s, not 150 s.
+        out = self._run_warm_wait(40, [
+            (-200, "gen_start"),
+            (-38, "wake"),
+        ])
+        self.assertIn("NEW_MESSAGES", out)
+
+    def test_warm_wait_no_rescue_when_gen_started(self):
+        out = self._run_warm_wait(40, [
+            (-38, "wake"),
+            (-35, "gen_start"),
+        ])
+        self.assertIn("IDLE_TIMEOUT", out)
+
+    def test_warm_wait_no_rescue_when_acked(self):
+        out = self._run_warm_wait(40, [
+            (-38, "wake"),
+            (-30, "ack key=TESTKEY1"),
+        ])
+        self.assertIn("IDLE_TIMEOUT", out)
+
+    def test_warm_wait_classic_stranded_rescue(self):
+        out = self._run_warm_wait(200, [(-300, "gen_start")])
+        self.assertIn("NEW_MESSAGES", out)
+
+    def _run_watch(self, timing_lines, burst_age=120):
+        import tempfile
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            home = os.path.join(td, "home")
+            for d in ("hooks/runtime", "hooks/state",
+                      "messaging-relay/inbox",
+                      "messaging-relay/processing"):
+                os.makedirs(os.path.join(home, d))
+            with open(os.path.join(
+                    home, "hooks/runtime/hatch_hook_runtime.sh"),
+                    "w", encoding="utf-8") as f:
+                f.write('silent(){ echo "SILENT $1"; }\n'
+                        'log(){ echo "LOG $1"; }\n'
+                        'wake(){ echo "WAKE"; }\n')
+            now = _time.time()
+            burst = os.path.join(
+                home, "messaging-relay/processing/qq-b1.json")
+            with open(burst, "w", encoding="utf-8") as f:
+                json.dump({"idempotency_key": "K1", "texts": ["画图"]}, f)
+            os.utime(burst, (now - burst_age, now - burst_age))
+            tlog = os.path.join(home, "messaging-relay/timing.log")
+            with open(tlog, "w", encoding="utf-8") as f:
+                for off, kind in timing_lines:
+                    f.write(f"{now + off:.3f} {kind}\n")
+            env = dict(os.environ, HOME=home, QQ_MUSE_RELAY_DIR=ROOT,
+                       QQ_RELAY_LOCAL="1")
+            subprocess.run(
+                ["bash", os.path.join(ROOT, "muse_side",
+                                      "qq-relay-watch.sh")],
+                capture_output=True, text=True, env=env, timeout=60)
+            with open(tlog, encoding="utf-8") as f:
+                return f.read()
+
+    def test_watch_no_recycle_while_generation_alive(self):
+        # 2026-12-19 09:12: cold-start drawing recycled twice at
+        # 90 s because the marker went stale mid-generation.
+        tlog = self._run_watch([(-65, "gen_start"), (-60, "ack key=K1")])
+        self.assertNotIn("recycle", tlog)
+
+    def test_watch_no_recycle_with_recent_ack(self):
+        tlog = self._run_watch([(-100, "ack key=K1")])
+        self.assertNotIn("recycle", tlog)
+
+    def test_watch_recycles_dead_claim(self):
+        tlog = self._run_watch([(-600, "gen_start")])
+        self.assertIn("recycle", tlog)
+
+    def test_hook_json_matches_prompt(self):
+        with open(os.path.join(ROOT, "muse_side", "qq-relay-hook.json"),
+                  encoding="utf-8") as f:
+            hook = json.load(f)
+        with open(os.path.join(ROOT, "muse_side", "qq-relay-prompt.txt"),
+                  encoding="utf-8") as f:
+            prompt = f.read().strip()
+        self.assertEqual(hook["prompt"], prompt)
+        self.assertTrue(hook["script_path"].endswith("qq-relay-watch.sh"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,32 @@
+# Install: sudo cp systemd/qq-front.service /etc/systemd/system/ &&
+#   sudo systemctl daemon-reload && sudo systemctl enable --now qq-front
+# Adjust User= and the paths below to your setup.
+[Unit]
+Description=qq-muse-relay QQ front (receive + send only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qqfront
+WorkingDirectory=/home/qqfront/qq-muse-relay
+Environment=FRONT_HOME=/home/qqfront/messaging-front
+Environment=QQ_BOT_ENV_FILE=/home/qqfront/messaging-front/qq-bot.env
+ExecStart=/usr/bin/python3 -u /home/qqfront/qq-muse-relay/front/qq_front.py
+Restart=on-failure
+RestartSec=10
+# Liveness (2026-12-09): the main thread sends WATCHDOG=1 every 10 s
+# while the gateway and outbox threads are alive and progressing; it
+# exits on its own (code 3) when one dies/stalls. WatchdogSec catches
+# a hang of the main thread itself.
+NotifyAccess=main
+WatchdogSec=90
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/home/qqfront/messaging-front
+# Strongly recommended: only accept messages from your own openid(s).
+#Environment=QQ_ALLOWED_OPENIDS=<openid>[,<openid>...]
+
+[Install]
+WantedBy=multi-user.target

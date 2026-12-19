@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.env
+!systemd/*.env.example
+qq-bot.env
+messaging-front/
