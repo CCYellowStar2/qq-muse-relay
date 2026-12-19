@@ -26,6 +26,7 @@ def load(name):
 
 summary = load("qq-relay-burst-summary.py")
 media_wait = load("qq-relay-media-wait.py")
+frames_mod = load("qq-relay-frames.py")
 send = load("qq-relay-send.py")
 
 
@@ -449,3 +450,83 @@ class MediaWaitTests(unittest.TestCase):
             {"idempotency_key": "x", "media": []}, timeout=5)
         self.assertEqual((ready, errors, timed_out), ([], {}, []))
         self.assertEqual(waited, 0.0)
+
+
+class FramesToolTests(unittest.TestCase):
+    """qq-relay-frames.py: standardized extraction + timing."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._orig_timing = frames_mod.TIMING_LOG
+        self._orig_root = frames_mod.FRAMES_ROOT
+        frames_mod.TIMING_LOG = os.path.join(self._td.name,
+                                             "timing.log")
+        frames_mod.FRAMES_ROOT = os.path.join(self._td.name,
+                                              "frames")
+
+    def tearDown(self):
+        frames_mod.TIMING_LOG = self._orig_timing
+        frames_mod.FRAMES_ROOT = self._orig_root
+        self._td.cleanup()
+
+    def make_gif(self, n=20, size=(64, 48)):
+        from PIL import Image
+        path = os.path.join(self._td.name, "anim.gif")
+        frames = []
+        for i in range(n):
+            img = Image.new("RGB", size, (i * 10 % 256, 40, 80))
+            frames.append(img)
+        frames[0].save(path, save_all=True,
+                       append_images=frames[1:], duration=100,
+                       loop=0)
+        return path
+
+    def test_pick_indices_even_and_capped(self):
+        self.assertEqual(frames_mod.pick_indices(5, 8),
+                         [0, 1, 2, 3, 4])
+        idx = frames_mod.pick_indices(51, 8)
+        self.assertEqual(len(idx), 8)
+        self.assertEqual(idx[0], 0)
+        self.assertEqual(idx[-1], 50)
+        self.assertEqual(idx, sorted(idx))
+
+    def test_animated_extracts_sheet_and_frames(self):
+        path = self.make_gif(20)
+        result = frames_mod.extract(path, want=8)
+        self.assertEqual(result["kind"], "animated")
+        self.assertEqual(result["total_frames"], 20)
+        self.assertEqual(len(result["frames"]), 8)
+        self.assertTrue(os.path.exists(result["sheet"]))
+        for fp in result["frames"]:
+            self.assertTrue(os.path.exists(fp))
+        self.assertEqual(len(result["frame_times"]), 8)
+        self.assertAlmostEqual(result["duration_secs"], 2.0,
+                               places=1)
+
+    def test_second_run_uses_cache(self):
+        path = self.make_gif(12)
+        first = frames_mod.extract(path, want=8)
+        self.assertFalse(first["cached"])
+        second = frames_mod.extract(path, want=8)
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["sheet"], first["sheet"])
+
+    def test_static_passthrough(self):
+        from PIL import Image
+        path = os.path.join(self._td.name, "still.png")
+        Image.new("RGB", (32, 32), (1, 2, 3)).save(path)
+        result = frames_mod.extract(path)
+        self.assertEqual(result["kind"], "static")
+        self.assertEqual(result["frames"], [path])
+        self.assertIsNone(result["sheet"])
+
+    def test_timing_lines_written_with_key(self):
+        path = self.make_gif(10)
+        frames_mod.log_timing("frames_start", key="k1")
+        frames_mod.extract(path, want=4)
+        frames_mod.log_timing("frames_done", key="k1", secs="0.10",
+                              n=4, kind="animated")
+        with open(frames_mod.TIMING_LOG, encoding="utf-8") as f:
+            log = f.read()
+        self.assertIn("frames_start key=k1", log)
+        self.assertIn("frames_done key=k1", log)
