@@ -55,6 +55,63 @@ def pick_indices(total, want):
                    for i in range(want)})
 
 
+DYN_MIN_FRAMES = 6
+DYN_MAX_FRAMES = 16
+DYN_FRAMES_PER_SEC = 2.0
+
+
+def dynamic_target_count(total, duration_secs):
+    """How many frames a GIF of this length deserves: ~2/sec,
+    clamped; very short GIFs keep every frame."""
+    if total <= 12:
+        return total
+    n = round(duration_secs * DYN_FRAMES_PER_SEC)
+    return max(DYN_MIN_FRAMES, min(DYN_MAX_FRAMES, n))
+
+
+def _frame_diffs(im, total):
+    """Per-frame change score vs the previous frame, computed on
+    64px thumbnails (cheap even for long GIFs)."""
+    diffs = [0.0] * total
+    prev = None
+    for i in range(total):
+        im.seek(i)
+        thumb = im.convert("L").resize((64, 64))
+        data = list(thumb.getdata())
+        if prev is not None:
+            diffs[i] = sum(abs(a - b) for a, b in zip(data, prev)) \
+                / len(data)
+        prev = data
+    return diffs
+
+
+def dynamic_pick(im, total, duration_secs):
+    """Segment the timeline into N equal parts and pick the
+    most-changed frame in each, so quiet stretches don't waste
+    slots and action peaks are covered. First and last frames
+    are always included."""
+    n = dynamic_target_count(total, duration_secs)
+    if n >= total:
+        return list(range(total))
+    diffs = _frame_diffs(im, total)
+    picked = {0, total - 1}
+    seg = total / n
+    for s in range(n):
+        lo = int(s * seg)
+        hi = max(lo + 1, int((s + 1) * seg))
+        best = max(range(lo, min(hi, total)),
+                   key=lambda i: diffs[i])
+        picked.add(best)
+    picked = sorted(picked)
+    # Endpoints ride on top of segment picks; trim the
+    # least-changed interior picks back to the cap.
+    while len(picked) > DYN_MAX_FRAMES:
+        interior = picked[1:-1]
+        weakest = min(interior, key=lambda i: diffs[i])
+        picked.remove(weakest)
+    return picked
+
+
 def build_sheet(frame_imgs, labels, out_path):
     from PIL import Image, ImageDraw, ImageFont
     cells = []
@@ -83,7 +140,7 @@ def build_sheet(frame_imgs, labels, out_path):
     sheet.save(out_path, "PNG")
 
 
-def extract(media_path, want=DEFAULT_FRAMES):
+def extract(media_path, want=None):
     from PIL import Image
     im = Image.open(media_path)
     try:
@@ -110,13 +167,14 @@ def _extract_open(im, media_path, want):
             if (meta.get("src_size") == stat.st_size
                     and meta.get("src_mtime") == stat.st_mtime
                     and meta.get("want") == want
+                    and meta.get("mode") == ("dynamic" if want is None
+                                             else "fixed")
                     and os.path.exists(meta.get("sheet") or "")):
                 meta["cached"] = True
                 return meta
         except Exception:
             pass
     os.makedirs(out_dir, exist_ok=True)
-    indices = pick_indices(total, want)
     # Per-frame durations for timestamps (ms).
     durations = []
     for i in range(total):
@@ -127,6 +185,10 @@ def _extract_open(im, media_path, want):
     for d in durations:
         starts.append(acc / 1000.0)
         acc += d
+    if want is None:
+        indices = dynamic_pick(im, total, acc / 1000.0)
+    else:
+        indices = pick_indices(total, want)
     frame_paths = []
     frame_imgs = []
     labels = []
@@ -146,7 +208,8 @@ def _extract_open(im, media_path, want):
               "frame_times": [round(starts[i], 2) for i in indices],
               "cached": False,
               "src_size": stat.st_size, "src_mtime": stat.st_mtime,
-              "want": want}
+              "want": want,
+              "mode": "dynamic" if want is None else "fixed"}
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False)
     return result
@@ -155,13 +218,15 @@ def _extract_open(im, media_path, want):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("media_path")
-    parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
+    parser.add_argument("--frames", type=int, default=0,
+                        help="0 = dynamic (default)")
     parser.add_argument("--key", default=None)
     args = parser.parse_args()
     log_timing("frames_start", key=args.key)
     t0 = time.time()
     try:
-        result = extract(args.media_path, want=max(2, args.frames))
+        want = None if args.frames <= 0 else max(2, args.frames)
+        result = extract(args.media_path, want=want)
     except Exception as e:  # noqa: BLE001 - reported to worker
         result = {"kind": "unsupported", "sheet": None,
                   "frames": [args.media_path], "total_frames": 0,

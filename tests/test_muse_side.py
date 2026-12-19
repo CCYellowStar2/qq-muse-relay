@@ -530,3 +530,35 @@ class FramesToolTests(unittest.TestCase):
             log = f.read()
         self.assertIn("frames_start key=k1", log)
         self.assertIn("frames_done key=k1", log)
+
+    def test_dynamic_target_count_bounds(self):
+        t = frames_mod.dynamic_target_count
+        self.assertEqual(t(10, 1.0), 10)      # short: keep all
+        self.assertEqual(t(51, 5.1), 10)      # ~2/sec
+        self.assertEqual(t(72, 7.2), 14)
+        self.assertEqual(t(500, 60.0), 16)    # clamped max
+        self.assertEqual(t(100, 1.0), 6)      # clamped min
+
+    def test_dynamic_pick_prefers_changed_frame(self):
+        from PIL import Image
+        path = os.path.join(self._td.name, "spike.gif")
+        frames = []
+        for i in range(30):
+            # Distinct base colors so PIL does not merge frames.
+            color = (250, 250, 250) if i == 17 else (10 + i, 10, 10)
+            frames.append(Image.new("RGB", (64, 48), color))
+        frames[0].save(path, save_all=True,
+                       append_images=frames[1:], duration=100,
+                       loop=0)
+        result = frames_mod.extract(path)  # dynamic default
+        self.assertEqual(result["mode"], "dynamic")
+        self.assertIn(1.7, result["frame_times"])  # spike frame
+        self.assertEqual(result["frame_times"][0], 0.0)
+        self.assertEqual(result["frame_times"][-1], 2.9)
+        self.assertLessEqual(len(result["frames"]), 16)
+
+    def test_fixed_frames_override_still_works(self):
+        path = self.make_gif(30)
+        result = frames_mod.extract(path, want=4)
+        self.assertEqual(result["mode"], "fixed")
+        self.assertEqual(len(result["frames"]), 4)
