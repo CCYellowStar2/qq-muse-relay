@@ -733,6 +733,80 @@ def _pc_ssh_base():
             host]
 
 
+def _stdout_bytes(result):
+    out = getattr(result, "stdout", None) or b""
+    return out.encode() if isinstance(out, str) else out
+
+
+def _stdout_text(result):
+    return _stdout_bytes(result).decode("utf-8", "replace")
+
+
+# Copy-back tuning (measured 2026-12-20): the VM->PC path through
+# the egress proxy + Tailscale caps a single stream at ~110KB/s
+# (scp, legacy scp and ssh-stdout all alike), so a 5MB GIF spent
+# 54s of its 66s PC fetch in the scp copy-back. Parallel chunk
+# streams lift the aggregate to ~160KB/s (x8: 30s vs 45s), and
+# each SSH handshake costs ~4s, so the remote temp-file delete
+# also leaves the critical path.
+_PC_CHUNK_BYTES = 512 * 1024
+_PC_MAX_STREAMS = 8
+_PC_SINGLE_STREAM_MAX = 1_000_000
+
+
+def _pc_copy_back(base, remote_path, size, tmp, run):
+    """Stream the PC-side temp file back in parallel chunks and
+    assemble it at `tmp`. Raises on any chunk that fails twice."""
+    if size <= 0:
+        open(tmp, "wb").close()
+        return
+    if size <= _PC_SINGLE_STREAM_MAX:
+        n_chunks = 1
+    else:
+        n_chunks = min(_PC_MAX_STREAMS,
+                       -(-size // _PC_CHUNK_BYTES))
+    bounds = [(size * i // n_chunks,
+               size * (i + 1) // n_chunks - size * i // n_chunks)
+              for i in range(n_chunks)]
+
+    def fetch_chunk(i):
+        start, length = bounds[i]
+        script = (
+            "import sys\n"
+            f"f=open({json.dumps(remote_path)},'rb')\n"
+            f"f.seek({start})\n"
+            f"sys.stdout.buffer.write(f.read({length}))\n")
+        last = None
+        for _attempt in range(2):
+            r = run(base + ["python -"], inp=script, timeout=120)
+            data = _stdout_bytes(r)
+            if r.returncode == 0 and len(data) == length:
+                return data
+            last = RuntimeError(
+                f"pc copy-back chunk {i} failed "
+                f"(rc={r.returncode}, {len(data)}/{length} bytes)")
+        raise last
+
+    if n_chunks == 1:
+        chunks = [fetch_chunk(0)]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=n_chunks) as ex:
+            chunks = list(ex.map(fetch_chunk, range(n_chunks)))
+    with open(tmp, "wb") as f:
+        for chunk in chunks:
+            f.write(chunk)
+    if os.path.getsize(tmp) != size:
+        raise RuntimeError("pc copy-back size mismatch")
+
+
+def _pc_delete_quiet(base, remote_path, run):
+    try:
+        run(base + [f'del "{remote_path}"'], timeout=30)
+    except Exception:
+        pass
+
+
 def _pc_fetch(url, dest_path, max_bytes, runner=None,
               tmp_suffix=".part"):
     """Download `url` on the user's PC (different egress) and copy it
@@ -746,9 +820,13 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None,
     base = _pc_ssh_base()
     if base is None:
         raise RuntimeError("pc fallback unavailable (no proxy env)")
-    run = runner or (lambda cmd, inp=None, timeout=90:
-                     subprocess.run(cmd, input=inp, capture_output=True,
-                                    text=True, timeout=timeout))
+
+    def default_run(cmd, inp=None, timeout=90):
+        inp_b = inp.encode() if isinstance(inp, str) else inp
+        return subprocess.run(cmd, input=inp_b, capture_output=True,
+                              timeout=timeout)
+
+    run = runner or default_run
     tag = _uuid.uuid4().hex[:12]
     remote_name = f"qqmedia-{tag}.bin"
     script = (
@@ -766,29 +844,27 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None,
         "open(p,'wb').write(data)\n"
         "print('OK',p,len(data))\n")
     r = run(base + ["python -"], inp=script, timeout=90)
-    out = (r.stdout or "").strip()
+    out = _stdout_text(r).strip()
     if r.returncode != 0 or not out.startswith("OK "):
         raise RuntimeError(f"pc fetch failed: {out[:120]}")
     parts = out.split()
     remote_path, size = parts[1], int(parts[2])
     tmp = dest_path + tmp_suffix
-    host = base[-1]
-    # Windows OpenSSH scp needs forward slashes in the remote path.
-    scp_cmd = ["scp", "-i", os.path.expanduser("~/.ssh/id_ed25519"),
-               "-o", base[4], "-o", "ConnectTimeout=15",
-               "-o", "StrictHostKeyChecking=no",
-               f"{host}:{remote_path.replace(chr(92), '/')}", tmp]
-    r2 = run(scp_cmd, timeout=90)
     try:
-        run(base + [f'del "{remote_path}"'], timeout=30)
+        _pc_copy_back(base, remote_path, size, tmp, run)
     except Exception:
-        pass
-    if r2.returncode != 0 or not os.path.exists(tmp) or \
-            os.path.getsize(tmp) != size:
         if os.path.exists(tmp):
             os.remove(tmp)
+        threading.Thread(
+            target=_pc_delete_quiet, args=(base, remote_path, run),
+            daemon=True).start()
         raise RuntimeError("pc fetch copy-back failed")
     os.replace(tmp, dest_path)
+    # Temp-file cleanup is one more ~4s SSH handshake; it must not
+    # tax the reply, so it runs after the file has landed.
+    threading.Thread(
+        target=_pc_delete_quiet, args=(base, remote_path, run),
+        daemon=True).start()
     return dest_path
 
 

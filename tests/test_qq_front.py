@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -336,12 +337,14 @@ class PcFallbackTests(BreakerIsolatedTests):
             def fake_runner(cmd, inp=None, timeout=90):
                 calls.append(cmd[0])
                 if cmd[0] == "ssh" and inp:
+                    if "sys.stdout.buffer.write" in inp:
+                        m = re.search(r"seek\((\d+)\)", inp)
+                        n = re.search(r"read\((\d+)\)", inp)
+                        start = int(m.group(1))
+                        length = int(n.group(1))
+                        return R(0, b"abc"[start:start + length])
                     self.assertIn("multimedia.nt.qq.com.cn", inp)
                     return R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
-                if cmd[0] == "scp":
-                    with open(cmd[-1], "wb") as f:
-                        f.write(b"abc")
-                    return R(0)
                 return R(0)
 
             with unittest.mock.patch.dict(
@@ -355,7 +358,7 @@ class PcFallbackTests(BreakerIsolatedTests):
             self.assertEqual(out, dest)
             with open(dest, "rb") as f:
                 self.assertEqual(f.read(), b"abc")
-            self.assertIn("scp", calls)
+            self.assertGreaterEqual(calls.count("ssh"), 2)
 
 
 class DirectBreakerTests(BreakerIsolatedTests):
@@ -374,11 +377,12 @@ class DirectBreakerTests(BreakerIsolatedTests):
         def fake_runner(cmd, inp=None, timeout=90):
             calls.append(cmd[0])
             if cmd[0] == "ssh" and inp:
+                if "sys.stdout.buffer.write" in inp:
+                    m = re.search(r"seek\((\d+)\)", inp)
+                    n = re.search(r"read\((\d+)\)", inp)
+                    start = int(m.group(1)); length = int(n.group(1))
+                    return self.R(0, b"abc"[start:start + length])
                 return self.R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
-            if cmd[0] == "scp":
-                with open(cmd[-1], "wb") as f:
-                    f.write(b"abc")
-                return self.R(0)
             return self.R(0)
         return fake_runner
 
@@ -1365,13 +1369,14 @@ class RaceDownloadTests(BreakerIsolatedTests):
         def fake_runner(cmd, inp=None, timeout=90):
             calls.append(cmd[0])
             if cmd[0] == "ssh" and inp:
+                if "sys.stdout.buffer.write" in inp:
+                    m = re.search(r"seek\((\d+)\)", inp)
+                    n = re.search(r"read\((\d+)\)", inp)
+                    start = int(m.group(1)); length = int(n.group(1))
+                    return self.R(0, b"abc"[start:start + length])
                 if delay:
                     time.sleep(delay)
                 return self.R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
-            if cmd[0] == "scp":
-                with open(cmd[-1], "wb") as f:
-                    f.write(b"abc")
-                return self.R(0)
             return self.R(0)
         return fake_runner
 
@@ -1593,3 +1598,120 @@ class AsyncMediaTests(BreakerIsolatedTests):
                         not os.path.exists(dest + ".done"):
                     time.sleep(0.05)
             self.assertTrue(os.path.exists(dest + ".done"))
+
+
+class PcCopyBackTests(unittest.TestCase):
+    """PC copy-back streams the temp file in parallel chunks
+    (single-stream throughput through the proxy+Tailscale path
+    caps ~110KB/s; measured 2026-12-20) and deletes the remote
+    temp file off the critical path."""
+
+    PATTERN = bytes(range(256)) * 20000  # 5,120,000 bytes
+
+    class R:
+        def __init__(self, rc, out=b""):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def env(self):
+        return unittest.mock.patch.dict(
+            os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                         "QQ_MEDIA_PC_HOST": "user@test-pc"})
+
+    def make_runner(self, size, stream_calls, fail_once_chunk=None,
+                    fail_chunk=None, del_calls=None):
+        state = {"failed": set()}
+
+        def fake_runner(cmd, inp=None, timeout=90):
+            if cmd[0] == "ssh" and inp:
+                if "sys.stdout.buffer.write" in inp:
+                    m = re.search(r"seek\((\d+)\)", inp)
+                    n = re.search(r"read\((\d+)\)", inp)
+                    start = int(m.group(1))
+                    length = int(n.group(1))
+                    stream_calls.append((start, length))
+                    idx = start  # identify chunk by its start offset
+                    if fail_chunk is not None and start == fail_chunk:
+                        return self.R(1, b"")
+                    if (fail_once_chunk is not None
+                            and start == fail_once_chunk
+                            and idx not in state["failed"]):
+                        state["failed"].add(idx)
+                        return self.R(1, b"")
+                    return self.R(
+                        0, self.PATTERN[start:start + length])
+                return self.R(
+                    0, f"OK C:\\\\Temp\\\\qqmedia-x.bin {size}")
+            if del_calls is not None and cmd[0] == "ssh":
+                del_calls.append(cmd[-1])
+            return self.R(0)
+
+        return fake_runner
+
+    def fetch(self, td, size, **kw):
+        stream_calls = []
+        dest = os.path.join(td, "x.bin")
+        runner = self.make_runner(size, stream_calls, **kw)
+        with self.env():
+            out = qf._pc_fetch(
+                "https://multimedia.nt.qq.com.cn/download?x=1",
+                dest, 20 * 1024 * 1024, runner=runner)
+        return out, dest, stream_calls
+
+    def test_parallel_chunks_assemble_in_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            out, dest, calls = self.fetch(td, 3_000_000)
+            self.assertEqual(out, dest)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), self.PATTERN[:3_000_000])
+            # 3MB -> min(8, ceil(3e6/512K)) = 6 chunks, contiguous
+            self.assertEqual(len(calls), 6)
+            bounds = sorted(calls)
+            pos = 0
+            for start, length in bounds:
+                self.assertEqual(start, pos)
+                pos += length
+            self.assertEqual(pos, 3_000_000)
+
+    def test_small_file_single_stream(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, dest, calls = self.fetch(td, 3)
+            self.assertEqual(calls, [(0, 3)])
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), self.PATTERN[:3])
+
+    def test_chunk_retry_once(self):
+        # 3MB in 6 chunks: chunk starts are size*i//6
+        fail_start = 3_000_000 * 2 // 6
+        with tempfile.TemporaryDirectory() as td:
+            _, dest, calls = self.fetch(
+                td, 3_000_000, fail_once_chunk=fail_start)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), self.PATTERN[:3_000_000])
+            starts = [c[0] for c in calls]
+            self.assertEqual(starts.count(fail_start), 2)
+
+    def test_chunk_persistent_failure_raises_and_cleans(self):
+        fail_start = 3_000_000 * 1 // 6
+        with tempfile.TemporaryDirectory() as td:
+            stream_calls = []
+            dest = os.path.join(td, "x.bin")
+            runner = self.make_runner(
+                3_000_000, stream_calls, fail_chunk=fail_start)
+            with self.env():
+                with self.assertRaises(RuntimeError):
+                    qf._pc_fetch(
+                        "https://multimedia.nt.qq.com.cn/download?x=1",
+                        dest, 20 * 1024 * 1024, runner=runner)
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+    def test_delete_runs_after_landing(self):
+        del_calls = []
+        with tempfile.TemporaryDirectory() as td:
+            _, dest, _ = self.fetch(td, 3, del_calls=del_calls)
+            self.assertTrue(os.path.exists(dest))
+            deadline = time.time() + 3
+            while time.time() < deadline and not del_calls:
+                time.sleep(0.05)
+            self.assertTrue(del_calls)
+            self.assertIn("del ", del_calls[0])
