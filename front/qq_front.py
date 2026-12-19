@@ -877,15 +877,229 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None,
     return dest_path
 
 
+# --- IP-based direct fetch -------------------------------------
+# Measured 2026-12-20: hostname-based CONNECT through the egress
+# proxy stalls for multimedia.nt.qq.com.cn (the proxy-side
+# resolution path for this host), while CONNECT to real CDN edge
+# IPs succeeds (TLS handshake 6-9s, then HTTP flows). QQ is not
+# blocking this egress IP; resolving via DoH and connecting by
+# IP (SNI + cert verification against the hostname) restores the
+# direct path. Some edges still stall, so IPs are raced.
+
+_DOH_URL = "https://dns.google/resolve"
+_IP_CACHE_TTL = 600
+_IP_RACE_MAX = 4
+_IP_HEADER_BUDGET_FLOOR = 20  # cold edges: TLS alone took 6-9s+
+_ip_cache = {}
+_ip_cache_lock = threading.Lock()
+
+
+def _doh_resolve(host, timeout=10):
+    q = urllib.parse.urlencode({"name": host, "type": "A"})
+    req = urllib.request.Request(
+        f"{_DOH_URL}?{q}", headers={"accept": "application/dns-json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read())
+    ips = []
+    for ans in data.get("Answer", []):
+        if ans.get("type") == 1:
+            ip = ans.get("data", "")
+            # 198.18.0.0/15 is the proxy's fake-IP range, never a
+            # real CDN edge.
+            if ip and not ip.startswith("198.18."):
+                ips.append(ip)
+    return ips
+
+
+def _resolve_ips(host, resolver=None):
+    if resolver is not None:
+        return resolver(host)
+    now = time.time()
+    with _ip_cache_lock:
+        hit = _ip_cache.get(host)
+        if hit and now - hit[0] < _IP_CACHE_TTL:
+            return list(hit[1])
+    ips = _doh_resolve(host)
+    if ips:
+        with _ip_cache_lock:
+            _ip_cache[host] = (now, list(ips))
+    return ips
+
+
+def _proxy_connect(ip, host, timeout):
+    """CONNECT to ip:443 via the egress proxy; TLS with SNI and
+    certificate verification against `host`. Returns the wrapped
+    socket. Module-level so tests can patch it."""
+    proxy = os.environ.get("HTTPS_PROXY") or \
+        os.environ.get("https_proxy")
+    if not proxy:
+        raise RuntimeError("no proxy env for ip direct")
+    u = urllib.parse.urlsplit(proxy)
+    auth = base64.b64encode(
+        f"{u.username}:{u.password or ''}".encode()).decode()
+    s = socket.create_connection(
+        (u.hostname, u.port or 3128), timeout=timeout)
+    try:
+        s.sendall(
+            (f"CONNECT {ip}:443 HTTP/1.1\r\nHost: {ip}:443\r\n"
+             f"Proxy-Authorization: Basic {auth}\r\n\r\n").encode())
+        s.settimeout(timeout)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise ConnectionError("proxy closed during CONNECT")
+            resp += chunk
+            if len(resp) > 65536:
+                raise ConnectionError("proxy CONNECT response too large")
+        line = resp.split(b"\r\n")[0].decode(errors="replace")
+        if " 200" not in line:
+            raise ConnectionError(f"proxy CONNECT failed: {line[:80]}")
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(s, server_hostname=host)
+    except Exception:
+        try:
+            s.close()
+        except Exception:
+            pass
+        raise
+
+
+def _race_ips(ips, host, path, budget, connector):
+    """Race CONNECT+TLS+GET-headers across `ips` in waves of
+    _IP_RACE_MAX; first valid HTTP response wins. Edge quality
+    varies (cold edges stall TLS for 6-15s+, warm ones answer
+    in <1s), so waves keep trying fresh edges until the budget
+    runs out. Returns (resp, sock)."""
+    deadline = time.time() + budget
+    errors = []
+    for wave_start in range(0, len(ips), _IP_RACE_MAX):
+        wave = ips[wave_start:wave_start + _IP_RACE_MAX]
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        results = {}
+        done = threading.Event()
+        lock = threading.Lock()
+
+        def attempt(ip, remaining=remaining):
+            try:
+                sock = connector(ip, host, timeout=remaining)
+                try:
+                    req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                           "User-Agent: Mozilla/5.0\r\n"
+                           "Accept-Encoding: identity\r\n"
+                           "Connection: close\r\n\r\n")
+                    sock.sendall(req.encode())
+                    resp = http.client.HTTPResponse(sock)
+                    resp.begin()
+                except Exception:
+                    sock.close()
+                    raise
+                with lock:
+                    if "winner" not in results:
+                        results["winner"] = (resp, sock)
+                        done.set()
+                    else:
+                        sock.close()
+            except Exception as e:  # noqa: BLE001 - aggregated below
+                with lock:
+                    results.setdefault("errors", []).append(e)
+                    if len(results["errors"]) >= len(wave):
+                        done.set()
+
+        threads = [threading.Thread(target=attempt, args=(ip,),
+                                     daemon=True) for ip in wave]
+        for t in threads:
+            t.start()
+        done.wait(max(0.0, deadline - time.time()) + 5)
+        if "winner" in results:
+            return results["winner"]
+        errors.extend(results.get("errors", []))
+    raise TimeoutError(
+        f"ip direct failed for {host}: "
+        f"{errors[-1] if errors else 'no response in budget'}")
+
+
+def _ip_open_response(url, hosts, budget, resolver=None,
+                      connector=None):
+    """Open `url` via IP-based direct fetch, following redirects
+    (allowlist-checked per hop). Returns (resp, sock) with
+    headers already read."""
+    connector = connector or _proxy_connect
+    current = url
+    for _hop in range(4):
+        if not media_url_allowed(current, hosts):
+            raise RuntimeError(
+                f"media redirect to disallowed host: {current!r}")
+        parts = urllib.parse.urlsplit(current)
+        host = (parts.hostname or "").lower()
+        ips = _resolve_ips(host, resolver=resolver)
+        if not ips:
+            raise TimeoutError(f"no IPs resolved for {host}")
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        resp, sock = _race_ips(ips, host, path,
+                               budget, connector)
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location")
+            sock.close()
+            if not loc:
+                raise ConnectionError("redirect without Location")
+            current = urllib.parse.urljoin(current, loc)
+            continue
+        if resp.status != 200:
+            sock.close()
+            raise ConnectionError(f"media HTTP {resp.status}")
+        return resp, sock
+    raise ConnectionError("too many media redirects")
+
+
+def _direct_attempt_ip(url, dest_path, tmp, max_bytes, hosts,
+                       timeout, resolver=None, connector=None):
+    budget = max(timeout, _IP_HEADER_BUDGET_FLOOR)
+    resp, sock = _ip_open_response(
+        url, hosts, budget, resolver=resolver, connector=connector)
+    try:
+        declared = resp.headers.get("Content-Length")
+        if declared and declared.isdigit() and \
+                int(declared) > max_bytes:
+            raise RuntimeError(
+                f"attachment exceeds {max_bytes} bytes")
+        total = 0
+        with open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(
+                        f"attachment exceeds {max_bytes} bytes")
+                f.write(chunk)
+        os.replace(tmp, dest_path)
+        return dest_path
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def _direct_attempt(url, dest_path, tmp, max_bytes, hosts, opener,
                     timeout):
-    """One direct-egress attempt (fresh opener: QQ's media CDN
-    intermittently stalls mid-handshake through the egress proxy,
-    and a brand-new tunnel often gets through). Returns dest_path;
-    raises the network error. Size-cap violations raise
-    RuntimeError immediately."""
-    use_opener = opener or urllib.request.build_opener(
-        _CheckedRedirect(hosts))
+    """One direct-egress attempt. Production (opener=None) uses
+    the IP-based fetch above; an injected opener (tests) keeps
+    the legacy urllib path. Returns dest_path; raises the
+    network error. Size-cap violations raise RuntimeError
+    immediately."""
+    if opener is None:
+        return _direct_attempt_ip(
+            url, dest_path, tmp, max_bytes, hosts, timeout)
+    use_opener = opener
     req = urllib.request.Request(
         url, headers={"User-Agent": "Mozilla/5.0"})
     try:

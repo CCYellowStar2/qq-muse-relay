@@ -1731,3 +1731,179 @@ class PcCopyBackTests(unittest.TestCase):
             self.assertEqual(timings["pc_size"], 3_000_000)
             self.assertIn("pc_download_secs", timings)
             self.assertIn("pc_copyback_secs", timings)
+
+
+class FakeSock:
+    """Minimal socket stand-in for http.client.HTTPResponse."""
+
+    def __init__(self, responder):
+        self._responder = responder
+        self.request = b""
+        self.closed = False
+
+    def sendall(self, data):
+        self.request += data
+
+    def makefile(self, mode, buffering=None):
+        import io
+        return io.BytesIO(self._responder(self.request))
+
+    def settimeout(self, _t):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class IpDirectTests(unittest.TestCase):
+    """IP-based direct fetch: DoH resolve + CONNECT-by-IP race.
+    Hostname CONNECT stalls for multimedia.nt.qq.com.cn through
+    the egress proxy; real edge IPs answer (2026-12-20)."""
+
+    HOSTS = ("qq.com", "qq.com.cn", "qpic.cn")
+    URL = "https://multimedia.nt.qq.com.cn/download?x=1"
+
+    def ok200(self, body=b"hello"):
+        return lambda req: (
+            b"HTTP/1.1 200 OK\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+    def fetch(self, td, connector, resolver=None, cap=1000):
+        dest = os.path.join(td, "x.bin")
+        tmp = dest + ".part"
+        out = qf._direct_attempt_ip(
+            self.URL, dest, tmp, cap, self.HOSTS, 5,
+            resolver=resolver or (lambda h: ["1.1.1.1", "2.2.2.2"]),
+            connector=connector)
+        return out, dest
+
+    def test_fetch_ok_sni_and_host_header(self):
+        seen = {}
+
+        def connector(ip, host, timeout):
+            seen["ip"] = ip
+            seen["sni"] = host
+            return FakeSock(self.ok200())
+
+        with tempfile.TemporaryDirectory() as td:
+            out, dest = self.fetch(td, connector)
+            self.assertEqual(out, dest)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"hello")
+        self.assertEqual(seen["sni"], "multimedia.nt.qq.com.cn")
+
+    def test_falls_to_second_ip(self):
+        def connector(ip, host, timeout):
+            if ip == "1.1.1.1":
+                raise TimeoutError("connect stalled")
+            return FakeSock(self.ok200(b"second"))
+
+        with tempfile.TemporaryDirectory() as td:
+            _, dest = self.fetch(td, connector)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"second")
+
+    def test_all_ips_fail_raises_timeout(self):
+        def connector(ip, host, timeout):
+            raise TimeoutError("connect stalled")
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(TimeoutError):
+                self.fetch(td, connector)
+
+    def test_redirect_same_host_followed(self):
+        def responder(req):
+            if b"/download?x=1" in req:
+                return (b"HTTP/1.1 302 Found\r\n"
+                        b"Location: /dl2\r\nContent-Length: 0\r\n\r\n")
+            return self.ok200(b"landed")(req)
+
+        def connector(ip, host, timeout):
+            return FakeSock(responder)
+
+        with tempfile.TemporaryDirectory() as td:
+            _, dest = self.fetch(td, connector)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"landed")
+
+    def test_redirect_to_disallowed_host_rejected(self):
+        def responder(req):
+            return (b"HTTP/1.1 302 Found\r\n"
+                    b"Location: https://evil.example.com/x\r\n"
+                    b"Content-Length: 0\r\n\r\n")
+
+        def connector(ip, host, timeout):
+            return FakeSock(responder)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                self.fetch(td, connector)
+
+    def test_size_cap_declared_and_streamed(self):
+        def connector(ip, host, timeout):
+            return FakeSock(self.ok200(b"x" * 100))
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                self.fetch(td, connector, cap=10)
+
+        def chunked(req):
+            return (b"HTTP/1.1 200 OK\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    b"64\r\n" + b"x" * 100 + b"\r\n0\r\n\r\n")
+
+        def connector2(ip, host, timeout):
+            return FakeSock(chunked)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                self.fetch(td, connector2, cap=10)
+
+    def test_http_error_status_raises(self):
+        def connector(ip, host, timeout):
+            return FakeSock(lambda req: (
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Content-Length: 0\r\n\r\n"))
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ConnectionError):
+                self.fetch(td, connector)
+
+    def test_doh_resolve_parses_and_filters_fake_ips(self):
+        import io as _io
+        payload = json.dumps({"Answer": [
+            {"type": 1, "data": "198.18.15.120"},
+            {"type": 1, "data": "43.163.179.27"},
+            {"type": 5, "data": "alias.example."},
+            {"type": 1, "data": "36.155.186.210"},
+        ]}).encode()
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return payload
+
+        with unittest.mock.patch.object(
+                qf.urllib.request, "urlopen",
+                lambda req, timeout=None: FakeResp()):
+            ips = qf._doh_resolve("multimedia.nt.qq.com.cn")
+        self.assertEqual(ips, ["43.163.179.27", "36.155.186.210"])
+
+    def test_second_wave_ip_wins(self):
+        ips = [f"10.0.0.{i}" for i in range(1, 7)]
+
+        def connector(ip, host, timeout):
+            if ip != "10.0.0.6":
+                raise TimeoutError("edge stalled")
+            return FakeSock(self.ok200(b"wave2"))
+
+        with tempfile.TemporaryDirectory() as td:
+            _, dest = self.fetch(td, connector,
+                                 resolver=lambda h: ips)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"wave2")
