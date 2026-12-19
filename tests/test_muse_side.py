@@ -385,6 +385,24 @@ class AsyncMediaSummaryTests(unittest.TestCase):
 
 
 class MediaWaitTests(unittest.TestCase):
+    def setUp(self):
+        # Never touch the live warm marker / timing log: a test
+        # refreshing the marker makes the watch hook believe a
+        # warm worker is alive and it stops claiming bursts
+        # (2026-12-20: a plain @ waited 3 min behind test runs).
+        self._td = tempfile.TemporaryDirectory()
+        self._old_marker = media_wait.WARM_MARKER
+        self._old_timing = media_wait.TIMING_LOG
+        media_wait.WARM_MARKER = os.path.join(
+            self._td.name, "qq-relay-warm")
+        media_wait.TIMING_LOG = os.path.join(
+            self._td.name, "timing.log")
+
+    def tearDown(self):
+        media_wait.WARM_MARKER = self._old_marker
+        media_wait.TIMING_LOG = self._old_timing
+        self._td.cleanup()
+
     def burst(self, dest):
         return {"idempotency_key": "mw1",
                 "media": [{"kind": "image", "path": dest,

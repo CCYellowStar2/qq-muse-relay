@@ -24,7 +24,9 @@ HOME = os.path.expanduser("~")
 RELAY_DIR = os.environ.get("RELAY_DIR", os.path.join(HOME, "messaging-relay"))
 TIMING_LOG = os.environ.get("RELAY_TIMING_LOG",
                             os.path.join(RELAY_DIR, "timing.log"))
-WARM_MARKER = os.path.join(HOME, "hooks", "state", "qq-relay-warm")
+WARM_MARKER = os.environ.get(
+    "QQ_WARM_MARKER",
+    os.path.join(HOME, "hooks", "state", "qq-relay-warm"))
 DEFAULT_TIMEOUT = float(os.environ.get("QQ_MEDIA_WAIT_SECS", "150"))
 
 
