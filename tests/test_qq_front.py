@@ -1715,3 +1715,19 @@ class PcCopyBackTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(del_calls)
             self.assertIn("del ", del_calls[0])
+
+    def test_timings_recorded(self):
+        with tempfile.TemporaryDirectory() as td:
+            stream_calls = []
+            dest = os.path.join(td, "x.bin")
+            runner = self.make_runner(3_000_000, stream_calls)
+            timings = {}
+            with self.env():
+                qf._pc_fetch(
+                    "https://multimedia.nt.qq.com.cn/download?x=1",
+                    dest, 20 * 1024 * 1024, runner=runner,
+                    timings=timings)
+            self.assertEqual(timings["pc_chunks"], 6)
+            self.assertEqual(timings["pc_size"], 3_000_000)
+            self.assertIn("pc_download_secs", timings)
+            self.assertIn("pc_copyback_secs", timings)

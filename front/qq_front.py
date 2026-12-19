@@ -759,7 +759,7 @@ def _pc_copy_back(base, remote_path, size, tmp, run):
     assemble it at `tmp`. Raises on any chunk that fails twice."""
     if size <= 0:
         open(tmp, "wb").close()
-        return
+        return 0
     if size <= _PC_SINGLE_STREAM_MAX:
         n_chunks = 1
     else:
@@ -798,6 +798,7 @@ def _pc_copy_back(base, remote_path, size, tmp, run):
             f.write(chunk)
     if os.path.getsize(tmp) != size:
         raise RuntimeError("pc copy-back size mismatch")
+    return n_chunks
 
 
 def _pc_delete_quiet(base, remote_path, run):
@@ -808,7 +809,7 @@ def _pc_delete_quiet(base, remote_path, run):
 
 
 def _pc_fetch(url, dest_path, max_bytes, runner=None,
-              tmp_suffix=".part"):
+              tmp_suffix=".part", timings=None):
     """Download `url` on the user's PC (different egress) and copy it
     back. QQ's media CDN stalls host-wide from this VM's egress proxy
     (verified 2026-12-18: 0 bytes at 90s, all TLS variants), while
@@ -843,15 +844,23 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None,
         f"p=os.path.join(os.environ.get('TEMP','C:\\\\Windows\\\\Temp'),{json.dumps(remote_name)})\n"
         "open(p,'wb').write(data)\n"
         "print('OK',p,len(data))\n")
+    t0 = time.time()
     r = run(base + ["python -"], inp=script, timeout=90)
+    if timings is not None:
+        timings["pc_download_secs"] = round(time.time() - t0, 1)
     out = _stdout_text(r).strip()
     if r.returncode != 0 or not out.startswith("OK "):
         raise RuntimeError(f"pc fetch failed: {out[:120]}")
     parts = out.split()
     remote_path, size = parts[1], int(parts[2])
     tmp = dest_path + tmp_suffix
+    t0 = time.time()
     try:
-        _pc_copy_back(base, remote_path, size, tmp, run)
+        n_chunks = _pc_copy_back(base, remote_path, size, tmp, run)
+        if timings is not None:
+            timings["pc_copyback_secs"] = round(time.time() - t0, 1)
+            timings["pc_chunks"] = n_chunks
+            timings["pc_size"] = size
     except Exception:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -938,7 +947,8 @@ def _pc_stagger_secs():
 
 
 def _race_pc_direct(url, dest_path, max_bytes, hosts, opener,
-                    pc_runner, direct_timeout, pc_stagger_secs, host):
+                    pc_runner, direct_timeout, pc_stagger_secs, host,
+                    timings=None):
     """Fetch via direct egress and the PC fallback concurrently;
     first success wins. Both racers write their own tmp file and
     atomically rename onto dest_path, so a late loser can only
@@ -975,7 +985,7 @@ def _race_pc_direct(url, dest_path, max_bytes, hosts, opener,
                     results["pc"] = "skipped"
                     return
             _pc_fetch(url, dest_path, max_bytes, runner=pc_runner,
-                      tmp_suffix=".part.p")
+                      tmp_suffix=".part.p", timings=timings)
             results["pc"] = None
         except Exception as e:  # noqa: BLE001 - reported to caller
             results["pc"] = e
@@ -1018,7 +1028,8 @@ def _race_pc_direct(url, dest_path, max_bytes, hosts, opener,
 
 
 def download_attachment(url, dest_path, max_bytes=None, timeout=15,
-                        hosts=None, opener=None, pc_runner=None):
+                        hosts=None, opener=None, pc_runner=None,
+                        timings=None):
     """Stream one attachment to dest_path (tmp + rename), size-capped.
     Only QQ CDN hosts (MEDIA_HOSTS) are fetched, on every redirect hop.
     Returns dest_path. Raises on any failure; never leaves a partial
@@ -1048,7 +1059,8 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
     if state == "open" and pc_enabled:
         try:
             return _pc_fetch(url, dest_path, max_bytes,
-                             runner=pc_runner, tmp_suffix=".part.p")
+                             runner=pc_runner, tmp_suffix=".part.p",
+                             timings=timings)
         except Exception:
             pass  # PC unreachable: direct below is the last resort
         try:
@@ -1071,7 +1083,7 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
         return _race_pc_direct(
             url, dest_path, max_bytes, hosts, opener, pc_runner,
             direct_timeout=min(timeout, MEDIA_DIRECT_PROBE_TIMEOUT),
-            pc_stagger_secs=0, host=host)
+            pc_stagger_secs=0, host=host, timings=timings)
     # Closed breaker: one short direct attempt first, so a
     # healthy direct path never pays an SSH round trip.
     try:
@@ -1086,7 +1098,8 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
     return _race_pc_direct(
         url, dest_path, max_bytes, hosts, opener, pc_runner,
         direct_timeout=timeout,
-        pc_stagger_secs=_pc_stagger_secs(), host=host)
+        pc_stagger_secs=_pc_stagger_secs(), host=host,
+        timings=timings)
 
 
 def _clean_name(value, limit=40):
@@ -1804,12 +1817,19 @@ class QQFrontCore:
 
     def _media_job(self, url, dest, burst_key=""):
         started = time.time()
+        timings = {}
         try:
             with self._media_sem:
-                download_attachment(url, dest)
+                download_attachment(url, dest, timings=timings)
             self._write_media_marker(dest + ".done", rc.now_iso())
+            seg = ""
+            if timings:
+                seg = (f" pc_dl={timings.get('pc_download_secs')} "
+                       f"pc_copy={timings.get('pc_copyback_secs')} "
+                       f"chunks={timings.get('pc_chunks')} "
+                       f"size={timings.get('pc_size')}")
             self.log(f"QQ_FRONT: media job done dest={os.path.basename(dest)} "
-                     f"secs={time.time() - started:.1f} key={burst_key}")
+                     f"secs={time.time() - started:.1f}{seg} key={burst_key}")
         except Exception as e:  # noqa: BLE001 - marker carries it
             self._write_media_marker(
                 dest + ".error", f"download failed: {str(e)[:200]}")
