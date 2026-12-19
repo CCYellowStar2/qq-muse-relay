@@ -21,13 +21,13 @@
   "sender": {"id": "<openid>", "scope": "user|group"},
   "reply": {"target": "user|group", "msg_id": "...", "api_path": "/v2/users/<openid>/messages"},
   "texts": ["消息正文", "[语音转写] ……"],
-  "media": [{"kind": "image|voice|video|file", "path": "<前端服务器上的路径>", "url": "...", "error": null}],
+  "media": [{"kind": "image|voice|video|file", "path": "<前端服务器上的路径>", "url": "...", "error": null, "status": "ready|pending|error", "quoted": false}],
   "messages": ["……逐条原始记录……"],
   "first_received_at": "...", "last_received_at": "...", "enqueued_at": "..."
 }
 ```
 
-下载失败的附件 `path` 为 null，`error` 字段写明原因。
+下载失败的附件 `path` 为 null，`error` 字段写明原因。媒体下载是异步的（2026-12-20 起）：burst 入队时附件可能还是 `status: "pending"`，`path` 是最终落点；前端后台下载完成后写 `<path>.done`，失败写 `<path>.error`（内容为失败原因）。worker 读媒体前用 `muse_side/qq-relay-media-wait.py <burst>` 等待落地。
 
 ## worker 流程
 

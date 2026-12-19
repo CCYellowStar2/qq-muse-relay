@@ -339,14 +339,16 @@ class PcFallbackTests(BreakerIsolatedTests):
                     self.assertIn("multimedia.nt.qq.com.cn", inp)
                     return R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
                 if cmd[0] == "scp":
-                    with open(dest + ".part", "wb") as f:
+                    with open(cmd[-1], "wb") as f:
                         f.write(b"abc")
                     return R(0)
                 return R(0)
 
             with unittest.mock.patch.dict(
                     os.environ,
-                    {"HTTPS_PROXY": "http://u:p@proxy:3128", "QQ_MEDIA_PC_HOST": "user@test-pc"}):
+                    {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                     "QQ_MEDIA_PC_HOST": "user@test-pc",
+                     "QQ_MEDIA_PC_STAGGER_SECS": "0"}):
                 out = qf.download_attachment(
                     "https://multimedia.nt.qq.com.cn/download?x=1",
                     dest, opener=DeadOpener(), pc_runner=fake_runner)
@@ -374,7 +376,7 @@ class DirectBreakerTests(BreakerIsolatedTests):
             if cmd[0] == "ssh" and inp:
                 return self.R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
             if cmd[0] == "scp":
-                with open(dest + ".part", "wb") as f:
+                with open(cmd[-1], "wb") as f:
                     f.write(b"abc")
                 return self.R(0)
             return self.R(0)
@@ -405,7 +407,9 @@ class DirectBreakerTests(BreakerIsolatedTests):
 
     def env(self):
         return unittest.mock.patch.dict(
-            os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128", "QQ_MEDIA_PC_HOST": "user@test-pc"})
+            os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                         "QQ_MEDIA_PC_HOST": "user@test-pc",
+                         "QQ_MEDIA_PC_STAGGER_SECS": "0"})
 
     def test_pc_success_marks_host_dead_then_pc_first(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1338,3 +1342,254 @@ class EventShapeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RaceDownloadTests(BreakerIsolatedTests):
+    """Direct and PC routes race: the first success wins, so a
+    stalled direct path stops taxing the reply (2026-12-20)."""
+
+    HOST = "multimedia.nt.qq.com.cn"
+    URL = "https://multimedia.nt.qq.com.cn/download?x=1"
+
+    class R:
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def env(self):
+        return unittest.mock.patch.dict(
+            os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                         "QQ_MEDIA_PC_HOST": "user@test-pc",
+                         "QQ_MEDIA_PC_STAGGER_SECS": "0"})
+
+    def pc_runner_for(self, calls, delay=0.0):
+        def fake_runner(cmd, inp=None, timeout=90):
+            calls.append(cmd[0])
+            if cmd[0] == "ssh" and inp:
+                if delay:
+                    time.sleep(delay)
+                return self.R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
+            if cmd[0] == "scp":
+                with open(cmd[-1], "wb") as f:
+                    f.write(b"abc")
+                return self.R(0)
+            return self.R(0)
+        return fake_runner
+
+    def ok_opener(self, delay=0.0):
+        class OkOpener:
+            def open(self, req, timeout=None):
+                if delay:
+                    time.sleep(delay)
+
+                class Resp:
+                    headers = {}
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+                    def read(self, n=-1):
+                        return b""
+                return Resp()
+        return OkOpener()
+
+    def test_pc_wins_over_slow_direct(self):
+        class SlowDeadOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                if self.calls > 1:
+                    time.sleep(3)  # the retry stalls; PC must win
+                raise TimeoutError("The read operation timed out")
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "x.jpg")
+            with self.env():
+                started = time.time()
+                out = qf.download_attachment(
+                    self.URL, dest, opener=SlowDeadOpener(),
+                    pc_runner=self.pc_runner_for([]))
+                elapsed = time.time() - started
+            self.assertEqual(out, dest)
+            self.assertLess(elapsed, 2.5)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"abc")
+            # Bookkeeping marks the host dead once direct ends.
+            deadline = time.time() + 5
+            while time.time() < deadline and \
+                    qf._direct_breaker_state(self.HOST) != "open":
+                time.sleep(0.1)
+            self.assertEqual(qf._direct_breaker_state(self.HOST), "open")
+
+    def test_direct_wins_probe_and_clears_breaker(self):
+        with qf._direct_breaker_lock:
+            qf._direct_dead_until[self.HOST] = time.time() - 1
+            qf._breaker_save_locked()
+        self.assertEqual(qf._direct_breaker_state(self.HOST), "probe")
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "x.jpg")
+            with self.env():
+                started = time.time()
+                out = qf.download_attachment(
+                    self.URL, dest, opener=self.ok_opener(),
+                    pc_runner=self.pc_runner_for([], delay=2))
+                elapsed = time.time() - started
+            self.assertEqual(out, dest)
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(
+                qf._direct_breaker_state(self.HOST), "closed")
+
+    def test_healthy_direct_never_touches_pc(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "x.jpg")
+            pc_calls = []
+            with self.env():
+                out = qf.download_attachment(
+                    self.URL, dest, opener=self.ok_opener(),
+                    pc_runner=self.pc_runner_for(pc_calls))
+            self.assertEqual(out, dest)
+            self.assertEqual(pc_calls, [])
+
+
+class AsyncMediaTests(BreakerIsolatedTests):
+    """Bursts enqueue before media bytes land; background jobs
+    drop .done/.error markers (2026-12-20)."""
+
+    def make_core(self, media_dir):
+        core = qf.QQFrontCore.__new__(qf.QQFrontCore)
+        core.log = lambda *a: None
+        core.media_dir = media_dir
+        core.fetch_media = None
+        core._media_async = True
+        core._media_jobs = {}
+        core._media_jobs_lock = threading.Lock()
+        core._media_sem = threading.Semaphore(4)
+        core._pending_media_jobs = []
+        core.media_resume_dirs = ()
+        core._recent_msg_ids = []
+        core.allowed_openids = frozenset()
+        core._learn_and_enrich_names = lambda d: None
+        core._maybe_send_ack = lambda burst: None
+        return core
+
+    def group_event(self):
+        return {
+            "id": "m-async-1",
+            "group_openid": "G1",
+            "content": "看这个",
+            "author": {"member_openid": "U1", "username": "小明"},
+            "mentions": [{"id": "BOT", "is_you": True}],
+            "attachments": [{
+                "content_type": "image/jpeg",
+                "filename": "x.jpg",
+                "url": "https://multimedia.nt.qq.com.cn/download?x=1",
+            }],
+            "timestamp": "2026-12-20T00:32:25+08:00",
+        }
+
+    def test_parse_defer_marks_pending_without_downloading(self):
+        jobs = []
+
+        def defer(url, dest):
+            jobs.append((url, dest))
+            return "pending"
+
+        with tempfile.TemporaryDirectory() as td:
+            burst = qf.parse_message_event(
+                "GROUP_MESSAGE_CREATE", self.group_event(),
+                media_dir=td, defer_media=defer)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(burst["media"][0]["status"], "pending")
+            self.assertTrue(burst["media"][0]["path"].endswith(".jpg"))
+            self.assertFalse(os.path.exists(burst["media"][0]["path"]))
+
+    def test_dispatch_enqueues_before_download_completes(self):
+        release = threading.Event()
+
+        def slow_download(url, dest, **kw):
+            release.wait(5)
+            with open(dest, "wb") as f:
+                f.write(b"img")
+            return dest
+
+        with tempfile.TemporaryDirectory() as td:
+            core = self.make_core(td)
+            enqueued = []
+            core.enqueue = enqueued.append
+            with unittest.mock.patch.object(
+                    qf, "download_attachment", slow_download):
+                result = core._dispatch_message("GROUP_MESSAGE_CREATE",
+                                        self.group_event())
+                self.assertEqual(result, "dispatch")
+                # Enqueued already, download still blocked.
+                self.assertEqual(len(enqueued), 1)
+                dest = enqueued[0]["media"][0]["path"]
+                self.assertEqual(enqueued[0]["media"][0]["status"],
+                                 "pending")
+                self.assertFalse(os.path.exists(dest + ".done"))
+                release.set()
+                deadline = time.time() + 5
+                while time.time() < deadline and \
+                        not os.path.exists(dest + ".done"):
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(dest + ".done"))
+                with open(dest, "rb") as f:
+                    self.assertEqual(f.read(), b"img")
+
+    def test_media_job_failure_writes_error_marker(self):
+        def failing_download(url, dest, **kw):
+            raise TimeoutError("cdn stalled")
+
+        with tempfile.TemporaryDirectory() as td:
+            core = self.make_core(td)
+            dest = os.path.join(td, "y.jpg")
+            with unittest.mock.patch.object(
+                    qf, "download_attachment", failing_download):
+                core._start_media_jobs(
+                    [("https://multimedia.nt.qq.com.cn/d?x=1", dest)],
+                    "k1")
+                deadline = time.time() + 5
+                while time.time() < deadline and \
+                        not os.path.exists(dest + ".error"):
+                    time.sleep(0.05)
+            self.assertTrue(os.path.exists(dest + ".error"))
+            with open(dest + ".error", encoding="utf-8") as f:
+                self.assertIn("cdn stalled", f.read())
+
+    def test_resume_pending_media_after_restart(self):
+        def ok_download(url, dest, **kw):
+            with open(dest, "wb") as f:
+                f.write(b"img")
+            return dest
+
+        with tempfile.TemporaryDirectory() as td:
+            media_dir = os.path.join(td, "media")
+            inbox = os.path.join(td, "inbox")
+            os.makedirs(media_dir)
+            os.makedirs(inbox)
+            dest = os.path.join(media_dir, "z.jpg")
+            burst = rc.make_burst(
+                channel="qq", idempotency_key="m9",
+                sender={"id": "U1", "scope": "group"},
+                reply={"target": "group", "group_openid": "G1",
+                       "msg_id": "m9",
+                       "api_path": "/v2/groups/G1/messages"},
+                messages=[{"message_id": "m9", "kind": "image",
+                           "media_path": dest,
+                           "media_status": "pending",
+                           "media_url":
+                               "https://multimedia.nt.qq.com.cn/d?x=1",
+                           "file_name": "z.jpg"}])
+            rc.atomic_write_json(
+                os.path.join(inbox, rc.burst_filename("qq", "m9")), burst)
+            core = self.make_core(media_dir)
+            core.media_resume_dirs = (inbox,)
+            with unittest.mock.patch.object(
+                    qf, "download_attachment", ok_download):
+                self.assertEqual(core.resume_pending_media(), 1)
+                deadline = time.time() + 5
+                while time.time() < deadline and \
+                        not os.path.exists(dest + ".done"):
+                    time.sleep(0.05)
+            self.assertTrue(os.path.exists(dest + ".done"))

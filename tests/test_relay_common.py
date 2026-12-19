@@ -144,3 +144,30 @@ class ClaimTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MediaStatusTests(unittest.TestCase):
+    def burst(self, entry):
+        return rc.make_burst(
+            channel="qq", idempotency_key="ms1",
+            sender={"id": "U1", "scope": "group"},
+            reply={"target": "group", "group_openid": "G1",
+                   "msg_id": "ms1",
+                   "api_path": "/v2/groups/G1/messages"},
+            messages=[entry])
+
+    def test_pending_status_preserved(self):
+        b = self.burst({"message_id": "ms1", "kind": "image",
+                        "media_path": "/m/x.jpg",
+                        "media_status": "pending",
+                        "media_url": "https://multimedia.nt.qq.com.cn/d"})
+        self.assertEqual(b["media"][0]["status"], "pending")
+
+    def test_ready_and_error_defaults(self):
+        b = self.burst({"message_id": "ms1", "kind": "image",
+                        "media_path": "/m/x.jpg"})
+        self.assertEqual(b["media"][0]["status"], "ready")
+        b = self.burst({"message_id": "ms1", "kind": "image",
+                        "media_error": "download failed: x",
+                        "media_url": "https://multimedia.nt.qq.com.cn/d"})
+        self.assertEqual(b["media"][0]["status"], "error")

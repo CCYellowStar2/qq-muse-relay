@@ -34,6 +34,27 @@ def truncate_texts(texts, limit=TEXT_LIMIT):
     return out, truncated
 
 
+def _media_status(item):
+    """Resolve one media entry against the filesystem: the front
+    downloads async now, so a burst may be summarized before its
+    bytes land. <path>.error carries the failure text."""
+    path = item.get("path")
+    if item.get("error"):
+        return "error", item.get("error")
+    if path and os.path.exists(path):
+        return "ready", None
+    if path and os.path.exists(path + ".error"):
+        try:
+            with open(path + ".error", encoding="utf-8") as f:
+                msg = f.read().strip()[:200]
+        except OSError:
+            msg = ""
+        return "error", msg or "download failed"
+    if item.get("status") == "pending" or path:
+        return "pending", None
+    return item.get("status"), None
+
+
 def summarize(path):
     with open(path, encoding="utf-8") as f:
         burst = json.load(f)
@@ -42,11 +63,14 @@ def summarize(path):
     for item in burst.get("media") or []:
         if not isinstance(item, dict):
             continue
+        status, error = _media_status(item)
         media.append({
             "kind": item.get("kind"),
             "path": item.get("path"),
             "file_name": item.get("file_name"),
-            "error": item.get("error"),
+            "error": error,
+            "status": status,
+            "quoted": bool(item.get("quoted")),
         })
     sender = burst.get("sender") or {}
     reply = burst.get("reply") or {}
@@ -73,7 +97,13 @@ def summarize(path):
         "texts": texts,
         "texts_truncated": truncated,
         "media": media,
-        "media_paths": [m["path"] for m in media if m.get("path")],
+        # Only ready media may be read; pending paths land via
+        # the front's async download (qq-relay-media-wait.py).
+        "media_paths": [m["path"] for m in media
+                        if m.get("path") and m.get("status") == "ready"],
+        "media_pending": [m["path"] for m in media
+                          if m.get("path")
+                          and m.get("status") == "pending"],
         "enqueued_at": burst.get("enqueued_at"),
         "idempotency_key": burst.get("idempotency_key"),
     }

@@ -733,7 +733,8 @@ def _pc_ssh_base():
             host]
 
 
-def _pc_fetch(url, dest_path, max_bytes, runner=None):
+def _pc_fetch(url, dest_path, max_bytes, runner=None,
+              tmp_suffix=".part"):
     """Download `url` on the user's PC (different egress) and copy it
     back. QQ's media CDN stalls host-wide from this VM's egress proxy
     (verified 2026-12-18: 0 bytes at 90s, all TLS variants), while
@@ -770,7 +771,7 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None):
         raise RuntimeError(f"pc fetch failed: {out[:120]}")
     parts = out.split()
     remote_path, size = parts[1], int(parts[2])
-    tmp = dest_path + ".part"
+    tmp = dest_path + tmp_suffix
     host = base[-1]
     # Windows OpenSSH scp needs forward slashes in the remote path.
     scp_cmd = ["scp", "-i", os.path.expanduser("~/.ssh/id_ed25519"),
@@ -791,48 +792,153 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None):
     return dest_path
 
 
-def _direct_download(url, dest_path, tmp, max_bytes, hosts, opener,
-                     timeout, attempts):
-    """Try this VM's direct egress `attempts` times (fresh opener
-    per attempt: QQ's media CDN intermittently stalls mid-handshake
-    through the egress proxy, and a brand-new tunnel often gets
-    through). Returns dest_path; raises the last network error.
-    Size-cap violations raise RuntimeError immediately."""
-    last_exc = None
-    for _attempt in range(attempts):
-        use_opener = opener or urllib.request.build_opener(
-            _CheckedRedirect(hosts))
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            with use_opener.open(req, timeout=timeout) as resp, \
-                    open(tmp, "wb") as f:
-                declared = resp.headers.get("Content-Length") if \
-                    getattr(resp, "headers", None) is not None else None
-                if declared and declared.isdigit() and \
-                        int(declared) > max_bytes:
+def _direct_attempt(url, dest_path, tmp, max_bytes, hosts, opener,
+                    timeout):
+    """One direct-egress attempt (fresh opener: QQ's media CDN
+    intermittently stalls mid-handshake through the egress proxy,
+    and a brand-new tunnel often gets through). Returns dest_path;
+    raises the network error. Size-cap violations raise
+    RuntimeError immediately."""
+    use_opener = opener or urllib.request.build_opener(
+        _CheckedRedirect(hosts))
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with use_opener.open(req, timeout=timeout) as resp, \
+                open(tmp, "wb") as f:
+            declared = resp.headers.get("Content-Length") if \
+                getattr(resp, "headers", None) is not None else None
+            if declared and declared.isdigit() and \
+                    int(declared) > max_bytes:
+                raise RuntimeError(
+                    f"attachment exceeds {max_bytes} bytes")
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
                     raise RuntimeError(
                         f"attachment exceeds {max_bytes} bytes")
-                total = 0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise RuntimeError(
-                            f"attachment exceeds {max_bytes} bytes")
-                    f.write(chunk)
-            os.replace(tmp, dest_path)
-            return dest_path
+                f.write(chunk)
+        os.replace(tmp, dest_path)
+        return dest_path
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _direct_download(url, dest_path, tmp, max_bytes, hosts, opener,
+                     timeout, attempts):
+    """Try this VM's direct egress `attempts` times. Returns
+    dest_path; raises the last network error."""
+    last_exc = None
+    for _attempt in range(attempts):
+        try:
+            return _direct_attempt(url, dest_path, tmp, max_bytes,
+                                   hosts, opener, timeout)
         except (TimeoutError, ConnectionError, OSError,
                 urllib.error.URLError) as e:
             last_exc = e
             continue
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
     raise last_exc
+
+
+# In the closed-breaker race the PC fetch starts this long after
+# the direct retry, so a healthy direct path never pays an SSH
+# round trip; a stalled direct path stops taxing the reply after
+# roughly stagger + PC time instead of two full timeouts.
+MEDIA_PC_STAGGER_SECS = float(os.environ.get(
+    "QQ_MEDIA_PC_STAGGER_SECS", "2"))
+
+
+def _pc_stagger_secs():
+    try:
+        return float(os.environ.get("QQ_MEDIA_PC_STAGGER_SECS",
+                                    MEDIA_PC_STAGGER_SECS))
+    except ValueError:
+        return MEDIA_PC_STAGGER_SECS
+
+
+def _race_pc_direct(url, dest_path, max_bytes, hosts, opener,
+                    pc_runner, direct_timeout, pc_stagger_secs, host):
+    """Fetch via direct egress and the PC fallback concurrently;
+    first success wins. Both racers write their own tmp file and
+    atomically rename onto dest_path, so a late loser can only
+    replace the winner's file with identical bytes.
+
+    Breaker bookkeeping: a direct success clears the dead mark; a
+    PC success with the direct attempt failed (re)marks the host
+    dead. When the PC wins while direct is still running, the
+    caller returns at once and a bookkeeping thread settles the
+    breaker when the direct attempt ends. Raises the direct
+    error when both routes fail; a size-cap RuntimeError from
+    direct propagates immediately (the PC route enforces the
+    same cap)."""
+    results = {}
+    direct_done = threading.Event()
+    pc_done = threading.Event()
+
+    def run_direct():
+        try:
+            _direct_attempt(url, dest_path, dest_path + ".part.d",
+                            max_bytes, hosts, opener, direct_timeout)
+            results["direct"] = None
+        except Exception as e:  # noqa: BLE001 - reported to caller
+            results["direct"] = e
+        finally:
+            direct_done.set()
+
+    def run_pc():
+        try:
+            if pc_stagger_secs > 0:
+                direct_done.wait(pc_stagger_secs)
+                if results.get("direct") is None and \
+                        direct_done.is_set():
+                    results["pc"] = "skipped"
+                    return
+            _pc_fetch(url, dest_path, max_bytes, runner=pc_runner,
+                      tmp_suffix=".part.p")
+            results["pc"] = None
+        except Exception as e:  # noqa: BLE001 - reported to caller
+            results["pc"] = e
+        finally:
+            pc_done.set()
+
+    def settle_breaker():
+        direct_done.wait()
+        if results.get("direct") is None:
+            _clear_direct_dead(host)
+        elif isinstance(results.get("direct"), RuntimeError):
+            pass  # size cap: not a reachability signal
+        else:
+            _mark_direct_dead(host)
+
+    t_direct = threading.Thread(target=run_direct, daemon=True)
+    t_pc = threading.Thread(target=run_pc, daemon=True)
+    t_direct.start()
+    t_pc.start()
+    while True:
+        if results.get("direct") is None and direct_done.is_set():
+            _clear_direct_dead(host)
+            return dest_path
+        if isinstance(results.get("direct"), RuntimeError):
+            raise results["direct"]
+        if results.get("pc") is None and pc_done.is_set():
+            # PC won. Settle the breaker now if direct already
+            # finished (the common fake/fast case); otherwise let
+            # a bookkeeping thread do it without delaying us.
+            if direct_done.wait(0.5):
+                settle_breaker()
+            else:
+                threading.Thread(target=settle_breaker,
+                                 daemon=True).start()
+            return dest_path
+        if direct_done.is_set() and pc_done.is_set():
+            break
+        time.sleep(0.02)
+    raise results["direct"]
 
 
 def download_attachment(url, dest_path, max_bytes=None, timeout=15,
@@ -845,10 +951,14 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
     Route choice per host (circuit breaker, see
     MEDIA_DIRECT_DEAD_SECS): a host whose direct path recently
     failed while the PC fallback worked is fetched PC-first, so
-    replies stop paying two 15s direct timeouts per image; after
-    the dead window direct is probed once with a short timeout.
-    The PC path is only a shortcut, never a single point of
-    failure: when it fails, direct is tried as the last resort."""
+    replies stop paying direct timeouts per image; after the dead
+    window the direct path is probed in a race against the PC
+    fetch, so recovery is picked up without taxing the reply.
+    With no dead mark, one short direct attempt runs first; if it
+    fails, the PC fetch races a full-timeout direct retry (PC
+    staggered by MEDIA_PC_STAGGER_SECS). The PC path is only a
+    shortcut, never a single point of failure: when it fails,
+    direct is tried as the last resort."""
     max_bytes = MEDIA_MAX_BYTES if max_bytes is None else max_bytes
     hosts = MEDIA_HOSTS if hosts is None else hosts
     if not media_url_allowed(url, hosts):
@@ -859,41 +969,48 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
     tmp = dest_path + ".part"
     pc_enabled = os.environ.get("QQ_MEDIA_PC_FALLBACK", "1") != "0"
     state = _direct_breaker_state(host)
-    pc_tried = False
     if state == "open" and pc_enabled:
-        pc_tried = True
         try:
-            return _pc_fetch(url, dest_path, max_bytes, runner=pc_runner)
+            return _pc_fetch(url, dest_path, max_bytes,
+                             runner=pc_runner, tmp_suffix=".part.p")
         except Exception:
             pass  # PC unreachable: direct below is the last resort
+        try:
+            out = _direct_download(url, dest_path, tmp, max_bytes,
+                                   hosts, opener, timeout, 1)
+            _clear_direct_dead(host)
+            return out
+        except (TimeoutError, ConnectionError, OSError,
+                urllib.error.URLError) as e:
+            # PC failed too and direct just failed again: direct
+            # is confirmed still dead, restart the dead window.
+            _mark_direct_dead(host)
+            raise e
+    if not pc_enabled:
+        out = _direct_download(url, dest_path, tmp, max_bytes,
+                               hosts, opener, timeout, 2)
+        _clear_direct_dead(host)
+        return out
     if state == "probe":
-        attempts, attempt_timeout = 1, min(
-            timeout, MEDIA_DIRECT_PROBE_TIMEOUT)
-    else:
-        attempts, attempt_timeout = 2, timeout
+        return _race_pc_direct(
+            url, dest_path, max_bytes, hosts, opener, pc_runner,
+            direct_timeout=min(timeout, MEDIA_DIRECT_PROBE_TIMEOUT),
+            pc_stagger_secs=0, host=host)
+    # Closed breaker: one short direct attempt first, so a
+    # healthy direct path never pays an SSH round trip.
     try:
-        out = _direct_download(url, dest_path, tmp, max_bytes, hosts,
-                               opener, attempt_timeout, attempts)
+        out = _direct_attempt(
+            url, dest_path, tmp, max_bytes, hosts, opener,
+            min(timeout, MEDIA_DIRECT_PROBE_TIMEOUT))
         _clear_direct_dead(host)
         return out
     except (TimeoutError, ConnectionError, OSError,
-            urllib.error.URLError) as e:
-        last_exc = e
-    # Direct egress cannot reach this host right now; fall back to
-    # downloading on the user's PC over Tailscale. Only a PC
-    # success marks the host direct-dead (proof the PC route works).
-    if pc_enabled and not pc_tried:
-        try:
-            out = _pc_fetch(url, dest_path, max_bytes, runner=pc_runner)
-            _mark_direct_dead(host)
-            return out
-        except Exception:
-            pass
-    if state == "open":
-        # PC failed too and direct just failed again: direct is
-        # confirmed still dead, restart the dead window.
-        _mark_direct_dead(host)
-    raise last_exc
+            urllib.error.URLError):
+        pass
+    return _race_pc_direct(
+        url, dest_path, max_bytes, hosts, opener, pc_runner,
+        direct_timeout=timeout,
+        pc_stagger_secs=_pc_stagger_secs(), host=host)
 
 
 def _clean_name(value, limit=40):
@@ -1027,7 +1144,8 @@ def _parse_quote(d):
     return quote
 
 
-def parse_message_event(event_type, d, fetch_media=None, media_dir=None):
+def parse_message_event(event_type, d, fetch_media=None, media_dir=None,
+                        defer_media=None):
     """Normalize a GROUP_AT/C2C dispatch payload into a burst, or
     return None for events we do not queue.
 
@@ -1036,7 +1154,11 @@ def parse_message_event(event_type, d, fetch_media=None, media_dir=None):
     are downloaded into media_dir under a name derived from the msg id
     (a redelivery overwrites the same file instead of piling up
     copies); a failed download keeps the entry with media_error + url
-    so the worker still sees that something arrived."""
+    so the worker still sees that something arrived. With defer_media
+    (callable(url, dest_path) -> "ready"|"pending") the download is
+    registered for async completion instead: the entry carries the
+    final media_path plus media_status, and the burst can be
+    enqueued (and acked) before the bytes land."""
     if event_type not in ("GROUP_AT_MESSAGE_CREATE", "C2C_MESSAGE_CREATE",
                           "GROUP_MESSAGE_CREATE"):
         return None
@@ -1110,17 +1232,23 @@ def parse_message_event(event_type, d, fetch_media=None, media_dir=None):
                 ext_override = "wav"
         if not url:
             entry["media_error"] = "attachment has no url"
-        elif fetch_media is not None and media_dir:
+        elif media_dir and (defer_media is not None or
+                            fetch_media is not None):
             ext = ext_override or (
                 fname.rsplit(".", 1)[-1][:8] if "." in fname else
                 {"image": "jpg", "video": "mp4", "voice": "silk"}.get(
                     kind, "bin"))
             ext = rc.sanitize_key(ext) or "bin"
             dest = os.path.join(media_dir, f"{stem}-{i}.{ext}")
-            try:
-                entry["media_path"] = fetch_media(url, dest)
-            except Exception as e:
-                entry["media_error"] = f"download failed: {str(e)[:120]}"
+            if defer_media is not None:
+                entry["media_path"] = dest
+                entry["media_status"] = defer_media(url, dest)
+            else:
+                try:
+                    entry["media_path"] = fetch_media(url, dest)
+                except Exception as e:
+                    entry["media_error"] = (
+                        f"download failed: {str(e)[:120]}")
         entries.append(entry)
     quote = _parse_quote(d)
     if quote:
@@ -1134,18 +1262,23 @@ def parse_message_event(event_type, d, fetch_media=None, media_dir=None):
                       "timestamp": d.get("timestamp")}
             if not qatt["url"]:
                 qentry["media_error"] = "quoted attachment has no url"
-            elif fetch_media is not None and media_dir:
+            elif media_dir and (defer_media is not None or
+                                fetch_media is not None):
                 ext = (qatt["file_name"].rsplit(".", 1)[-1][:8]
                        if "." in qatt["file_name"] else
                        {"image": "jpg", "video": "mp4",
                         "voice": "silk"}.get(qatt["kind"], "bin"))
                 ext = rc.sanitize_key(ext) or "bin"
                 dest = os.path.join(media_dir, f"{stem}-q{qi}.{ext}")
-                try:
-                    qentry["media_path"] = fetch_media(qatt["url"], dest)
-                except Exception as e:
-                    qentry["media_error"] = (
-                        f"download failed: {str(e)[:120]}")
+                if defer_media is not None:
+                    qentry["media_path"] = dest
+                    qentry["media_status"] = defer_media(qatt["url"], dest)
+                else:
+                    try:
+                        qentry["media_path"] = fetch_media(qatt["url"], dest)
+                    except Exception as e:
+                        qentry["media_error"] = (
+                            f"download failed: {str(e)[:120]}")
             entries.append(qentry)
         if entries:
             entries[0].update(quote)
@@ -1183,7 +1316,8 @@ class QQFrontCore:
                  clock=time.time, sleep=time.sleep, log=log,
                  fetch_media=None, media_dir=None, allowed_openids=None,
                  liveness=None, ambient_dir=None, session_state_path=None,
-                 member_names_path=None, ack_outbox_dir=None):
+                 member_names_path=None, ack_outbox_dir=None,
+                 media_resume_dirs=()):
         self.http = http
         self.liveness = liveness
         self.ws_factory = ws_factory
@@ -1194,6 +1328,19 @@ class QQFrontCore:
         self.log = log
         self.fetch_media = fetch_media
         self.media_dir = media_dir
+        # Async media (QQ_MEDIA_ASYNC=0 reverts to blocking
+        # downloads): bursts enqueue at once with media entries
+        # marked pending; background jobs land the bytes and
+        # drop <dest>.done / <dest>.error markers the worker
+        # waits on. A slow or frozen download then delays only
+        # the media-aware part of the reply, never the ack.
+        self._media_async = bool(media_dir) and \
+            os.environ.get("QQ_MEDIA_ASYNC", "1") != "0"
+        self._media_jobs = {}
+        self._media_jobs_lock = threading.Lock()
+        self._media_sem = threading.Semaphore(4)
+        self._pending_media_jobs = []
+        self.media_resume_dirs = tuple(media_resume_dirs or ())
         self.allowed_openids = frozenset(allowed_openids or ())
         self.session_id = None
         self.seq = None
@@ -1519,13 +1666,122 @@ class QQFrontCore:
                          f"QQ_ALLOWED_OPENIDS (sender {sender}, "
                          f"total {self.dropped_senders})")
                 return "ignored"
-        burst = parse_message_event(t, d, fetch_media=self.fetch_media,
-                                    media_dir=self.media_dir)
+        self._pending_media_jobs = []
+        if self._media_async:
+            burst = parse_message_event(
+                t, d, media_dir=self.media_dir,
+                defer_media=self._register_media_job)
+        else:
+            burst = parse_message_event(t, d,
+                                        fetch_media=self.fetch_media,
+                                        media_dir=self.media_dir)
         if burst is None:
             return "ignored"
         self.enqueue(burst)  # raises -> seq not advanced -> replay
+        if self._pending_media_jobs:
+            self._start_media_jobs(
+                self._pending_media_jobs,
+                burst.get("idempotency_key", ""))
+            self._pending_media_jobs = []
         self._maybe_send_ack(burst)
         return "dispatch"
+
+    # --- async media jobs (see _media_async) ---
+
+    def _register_media_job(self, url, dest):
+        """parse-time defer hook: record a download for after the
+        enqueue; returns the entry status for the burst."""
+        if os.path.exists(dest):
+            return "ready"
+        # A stale error marker from an earlier attempt must not
+        # fail this retry in the worker's eyes; clear it now,
+        # before the burst becomes visible.
+        try:
+            os.remove(dest + ".error")
+        except OSError:
+            pass
+        self._pending_media_jobs.append((url, dest))
+        return "pending"
+
+    def _start_media_jobs(self, jobs, burst_key=""):
+        for url, dest in jobs:
+            if os.path.exists(dest):
+                continue
+            with self._media_jobs_lock:
+                if dest in self._media_jobs:
+                    continue
+                t = threading.Thread(
+                    target=self._media_job, args=(url, dest, burst_key),
+                    daemon=True)
+                self._media_jobs[dest] = t
+            t.start()
+
+    @staticmethod
+    def _write_media_marker(marker_path, text):
+        tmp = marker_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, marker_path)
+        except OSError:
+            pass
+
+    def _media_job(self, url, dest, burst_key=""):
+        started = time.time()
+        try:
+            with self._media_sem:
+                download_attachment(url, dest)
+            self._write_media_marker(dest + ".done", rc.now_iso())
+            self.log(f"QQ_FRONT: media job done dest={os.path.basename(dest)} "
+                     f"secs={time.time() - started:.1f} key={burst_key}")
+        except Exception as e:  # noqa: BLE001 - marker carries it
+            self._write_media_marker(
+                dest + ".error", f"download failed: {str(e)[:200]}")
+            self.log(f"QQ_FRONT: media job failed dest={os.path.basename(dest)} "
+                     f"secs={time.time() - started:.1f} err={str(e)[:120]}")
+        finally:
+            with self._media_jobs_lock:
+                self._media_jobs.pop(dest, None)
+
+    def resume_pending_media(self):
+        """Restart downloads for bursts enqueued before a front
+        restart (their job threads died with the process)."""
+        if not self._media_async:
+            return 0
+        started = 0
+        for directory in self.media_resume_dirs:
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(directory, name),
+                              encoding="utf-8") as f:
+                        burst = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                jobs = []
+                for item in burst.get("media") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    url, dest = item.get("url"), item.get("path")
+                    if not url or not dest or item.get("error"):
+                        continue
+                    if os.path.exists(dest) or \
+                            os.path.exists(dest + ".error"):
+                        continue
+                    jobs.append((url, dest))
+                if jobs:
+                    self._start_media_jobs(
+                        jobs, burst.get("idempotency_key", ""))
+                    started += len(jobs)
+        if started:
+            self.log(f"QQ_FRONT: resumed {started} pending media "
+                     f"download(s) after restart")
+        return started
 
     _ACK_TEXTS = ("收到啦 🐳", "收到收到 🐳", "听见啦 🐳")
     _ACK_TASK_HINTS = ("画", "图", "视频", "动画", "查", "搜", "下载",
@@ -2670,11 +2926,16 @@ def main():
                    else os.path.join(FRONT_HOME, "conversations"))
     core = QQFrontCore(http, ws_connect, tokens, enqueue,
                        fetch_media=download_attachment, media_dir=MEDIA_DIR,
+                       media_resume_dirs=(
+                           INBOX_DIR,
+                           os.path.expanduser(
+                               "~/messaging-relay/processing")),
                        allowed_openids=ALLOWED_OPENIDS, liveness=live,
                        ambient_dir=ambient_dir,
                        session_state_path=SESSION_STATE_PATH,
                        member_names_path=MEMBER_NAMES_PATH,
                        ack_outbox_dir=OUTBOX_DIR)
+    core.resume_pending_media()
     t_gw = threading.Thread(target=core.run, name="gateway", daemon=True)
     t_out.start()
     t_gw.start()

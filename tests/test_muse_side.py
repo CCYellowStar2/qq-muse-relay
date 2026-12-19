@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -24,6 +25,7 @@ def load(name):
 
 
 summary = load("qq-relay-burst-summary.py")
+media_wait = load("qq-relay-media-wait.py")
 send = load("qq-relay-send.py")
 
 
@@ -330,3 +332,102 @@ class ShellTemplateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AsyncMediaSummaryTests(unittest.TestCase):
+    def burst_with_media(self, d, media_path, status="pending"):
+        burst = rc.make_burst(
+            channel="qq", idempotency_key="am1",
+            sender={"id": "U1", "scope": "group"},
+            reply={"target": "group", "group_openid": "G1",
+                   "msg_id": "am1",
+                   "api_path": "/v2/groups/G1/messages"},
+            messages=[{"message_id": "am1", "kind": "image",
+                       "media_path": media_path,
+                       "media_status": status,
+                       "media_url":
+                           "https://multimedia.nt.qq.com.cn/d?x=1",
+                       "file_name": "x.jpg", "quoted": True}])
+        p = os.path.join(d, rc.burst_filename("qq", "am1"))
+        rc.atomic_write_json(p, burst)
+        return p
+
+    def test_pending_media_not_in_media_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.jpg")
+            b = summary.summarize(self.burst_with_media(d, dest))
+            self.assertEqual(b["media_pending"], [dest])
+            self.assertEqual(b["media_paths"], [])
+            self.assertEqual(b["media"][0]["status"], "pending")
+            self.assertTrue(b["media"][0]["quoted"])
+
+    def test_landed_media_becomes_ready(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.jpg")
+            p = self.burst_with_media(d, dest)
+            with open(dest, "wb") as f:
+                f.write(b"img")
+            b = summary.summarize(p)
+            self.assertEqual(b["media_paths"], [dest])
+            self.assertEqual(b["media_pending"], [])
+            self.assertEqual(b["media"][0]["status"], "ready")
+
+    def test_error_marker_surfaces_as_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.jpg")
+            p = self.burst_with_media(d, dest)
+            with open(dest + ".error", "w", encoding="utf-8") as f:
+                f.write("download failed: cdn stalled")
+            b = summary.summarize(p)
+            self.assertEqual(b["media"][0]["status"], "error")
+            self.assertIn("cdn stalled", b["media"][0]["error"])
+            self.assertEqual(b["media_pending"], [])
+
+
+class MediaWaitTests(unittest.TestCase):
+    def burst(self, dest):
+        return {"idempotency_key": "mw1",
+                "media": [{"kind": "image", "path": dest,
+                           "status": "pending", "error": None,
+                           "url": "https://multimedia.nt.qq.com.cn/d"}]}
+
+    def test_waits_until_file_lands(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.jpg")
+
+            def land():
+                time.sleep(0.3)
+                with open(dest, "wb") as f:
+                    f.write(b"img")
+
+            threading.Thread(target=land).start()
+            ready, errors, timed_out, waited = media_wait.wait_for_media(
+                self.burst(dest), timeout=5, poll=0.05)
+            self.assertEqual(ready, [dest])
+            self.assertEqual(errors, {})
+            self.assertEqual(timed_out, [])
+            self.assertGreaterEqual(waited, 0.25)
+
+    def test_error_marker_and_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.jpg")
+            with open(dest + ".error", "w", encoding="utf-8") as f:
+                f.write("download failed: boom")
+            ready, errors, timed_out, _ = media_wait.wait_for_media(
+                self.burst(dest), timeout=5, poll=0.05)
+            self.assertEqual(ready, [])
+            self.assertIn("boom", errors[dest])
+
+            dest2 = os.path.join(d, "y.jpg")
+            ready, errors, timed_out, waited = \
+                media_wait.wait_for_media(
+                    self.burst(dest2), timeout=0.3, poll=0.05)
+            self.assertEqual(timed_out, [dest2])
+            self.assertLess(waited, 2)
+
+    def test_no_pending_returns_immediately(self):
+        ready, errors, timed_out, waited = media_wait.wait_for_media(
+            {"idempotency_key": "x", "media": []}, timeout=5)
+        self.assertEqual((ready, errors, timed_out), ([], {}, []))
+        self.assertEqual(waited, 0.0)

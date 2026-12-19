@@ -126,6 +126,12 @@ def make_burst(channel, idempotency_key, sender, reply, messages,
                 "error": m.get("media_error"),
                 "url": m.get("media_url"),
                 "quoted": bool(m.get("quoted")),
+                # Async media: "pending" means path is the final
+                # destination but the bytes may not have landed
+                # yet (front writes <path>.done / <path>.error).
+                "status": m.get("media_status") or (
+                    "error" if m.get("media_error") else
+                    "ready" if m.get("media_path") else None),
             })
     return {
         "version": FORMAT_VERSION,
