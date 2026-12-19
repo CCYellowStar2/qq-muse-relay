@@ -5,7 +5,7 @@
 # warm marker every few seconds; qq-relay-watch.sh sees the fresh
 # marker and stays silent (no duplicate wake).
 #
-# Usage: qq-relay-warm-wait.sh [WAIT_SECS=600]
+# Usage: qq-relay-warm-wait.sh [WAIT_SECS=1200]
 # Prints:
 #   NEW_MESSAGES + one JSON payload line (same shape as the hook wake
 #                  payload) when a burst is waiting
@@ -19,7 +19,7 @@ MARKER="$HOME/hooks/state/qq-relay-warm"
 TIMING_LOG="${RELAY_TIMING_LOG:-$HOME/messaging-relay/timing.log}"
 SUMMARY_HELPER="$REPO/muse_side/qq-relay-burst-summary.py"
 FETCH="$REPO/muse_client/fetch_inbox.py"
-WAIT_SECS="${1:-600}"
+WAIT_SECS="${1:-1200}"
 mkdir -p "$LOCAL_DIR" "$PROC_DIR" "$(dirname "$MARKER")" "$(dirname "$TIMING_LOG")"
 touch "$MARKER"
 
