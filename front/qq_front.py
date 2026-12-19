@@ -163,7 +163,7 @@ MEDIA_HOSTS = tuple(
 # probe direct once with a short timeout so recovery is picked up
 # automatically. State persists across front restarts.
 MEDIA_DIRECT_DEAD_SECS = float(os.environ.get(
-    "QQ_MEDIA_DIRECT_DEAD_SECS", "1800"))
+    "QQ_MEDIA_DIRECT_DEAD_SECS", "600"))
 MEDIA_DIRECT_PROBE_TIMEOUT = float(os.environ.get(
     "QQ_MEDIA_DIRECT_PROBE_TIMEOUT", "5"))
 MEDIA_BREAKER_PATH = os.path.join(STATE_DIR, "qq-media-direct.json")
@@ -889,7 +889,8 @@ def _pc_fetch(url, dest_path, max_bytes, runner=None,
 _DOH_URL = "https://dns.google/resolve"
 _IP_CACHE_TTL = 600
 _IP_RACE_MAX = 4
-_IP_HEADER_BUDGET_FLOOR = 20  # cold edges: TLS alone took 6-9s+
+_IP_HEADER_BUDGET_FLOOR = 30  # cold edges: TLS stalls 6-20s+
+_IP_WAVE_CAP = 15  # per-IP socket timeout inside one wave
 _ip_cache = {}
 _ip_cache_lock = threading.Lock()
 
@@ -981,10 +982,11 @@ def _race_ips(ips, host, path, budget, connector):
         results = {}
         done = threading.Event()
         lock = threading.Lock()
+        wave_timeout = min(remaining, _IP_WAVE_CAP)
 
-        def attempt(ip, remaining=remaining):
+        def attempt(ip, wave_timeout=wave_timeout):
             try:
-                sock = connector(ip, host, timeout=remaining)
+                sock = connector(ip, host, timeout=wave_timeout)
                 try:
                     req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
                            "User-Agent: Mozilla/5.0\r\n"
@@ -1004,7 +1006,7 @@ def _race_ips(ips, host, path, budget, connector):
                         sock.close()
             except Exception as e:  # noqa: BLE001 - aggregated below
                 with lock:
-                    results.setdefault("errors", []).append(e)
+                    results.setdefault("errors", []).append((ip, e))
                     if len(results["errors"]) >= len(wave):
                         done.set()
 
@@ -1012,13 +1014,15 @@ def _race_ips(ips, host, path, budget, connector):
                                      daemon=True) for ip in wave]
         for t in threads:
             t.start()
-        done.wait(max(0.0, deadline - time.time()) + 5)
+        done.wait(min(max(0.0, deadline - time.time()),
+                      _IP_WAVE_CAP + 5))
         if "winner" in results:
             return results["winner"]
         errors.extend(results.get("errors", []))
-    raise TimeoutError(
-        f"ip direct failed for {host}: "
-        f"{errors[-1] if errors else 'no response in budget'}")
+    detail = "; ".join(f"{ip}:{type(e).__name__}"
+                        for ip, e in errors) or "no response"
+    log(f"QQ_FRONT: media ip direct failed host={host} {detail}")
+    raise TimeoutError(f"ip direct failed for {host}: {detail}")
 
 
 def _ip_open_response(url, hosts, budget, resolver=None,
@@ -1255,9 +1259,9 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
     replies stop paying direct timeouts per image; after the dead
     window the direct path is probed in a race against the PC
     fetch, so recovery is picked up without taxing the reply.
-    With no dead mark, one short direct attempt runs first; if it
-    fails, the PC fetch races a full-timeout direct retry (PC
-    staggered by MEDIA_PC_STAGGER_SECS). The PC path is only a
+    With no dead mark, direct races the PC fetch from the start
+    (PC staggered by MEDIA_PC_STAGGER_SECS), so a cold-edge TLS
+    stall overlaps the PC fetch instead of preceding it. The PC path is only a
     shortcut, never a single point of failure: when it fails,
     direct is tried as the last resort."""
     max_bytes = MEDIA_MAX_BYTES if max_bytes is None else max_bytes
@@ -1298,17 +1302,12 @@ def download_attachment(url, dest_path, max_bytes=None, timeout=15,
             url, dest_path, max_bytes, hosts, opener, pc_runner,
             direct_timeout=min(timeout, MEDIA_DIRECT_PROBE_TIMEOUT),
             pc_stagger_secs=0, host=host, timings=timings)
-    # Closed breaker: one short direct attempt first, so a
-    # healthy direct path never pays an SSH round trip.
-    try:
-        out = _direct_attempt(
-            url, dest_path, tmp, max_bytes, hosts, opener,
-            min(timeout, MEDIA_DIRECT_PROBE_TIMEOUT))
-        _clear_direct_dead(host)
-        return out
-    except (TimeoutError, ConnectionError, OSError,
-            urllib.error.URLError):
-        pass
+    # Closed breaker: race direct against the PC fetch from the
+    # start (PC staggered a couple of seconds). Edge TLS quality
+    # varies minute to minute (0.7s warm, 20s+ stalled), so a
+    # serialized direct-first attempt taxes the reply whenever
+    # the edges are cold; racing overlaps the flake with the PC
+    # fetch instead.
     return _race_pc_direct(
         url, dest_path, max_bytes, hosts, opener, pc_runner,
         direct_timeout=timeout,

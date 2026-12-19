@@ -291,9 +291,7 @@ class BreakerIsolatedTests(unittest.TestCase):
 
 
 class DownloadRetryTests(BreakerIsolatedTests):
-    def test_retries_once_on_timeout_with_fresh_opener(self):
-        calls = []
-
+    def flaky_opener(self, calls):
         class FlakyOpener:
             def open(self, req, timeout=None):
                 calls.append(1)
@@ -309,15 +307,61 @@ class DownloadRetryTests(BreakerIsolatedTests):
                     def read(self, n=-1):
                         return b""
                 return Resp()
+        return FlakyOpener()
 
+    def test_pc_disabled_retries_once_with_fresh_opener(self):
+        # With the PC fallback off, direct keeps its two attempts.
+        calls = []
+        env = unittest.mock.patch.dict(
+            os.environ, {"QQ_MEDIA_PC_FALLBACK": "0"})
         with tempfile.TemporaryDirectory() as td:
             dest = os.path.join(td, "x.jpg")
-            out = qf.download_attachment(
-                "https://multimedia.nt.qq.com.cn/download?x=1", dest,
-                opener=FlakyOpener())
+            with env:
+                out = qf.download_attachment(
+                    "https://multimedia.nt.qq.com.cn/download?x=1",
+                    dest, opener=self.flaky_opener(calls))
             self.assertEqual(out, dest)
             self.assertTrue(os.path.exists(dest))
         self.assertEqual(len(calls), 2)
+
+    def test_direct_timeout_in_race_falls_back_to_pc(self):
+        # Race-first routing: one direct attempt; its timeout
+        # hands the win to the PC racer and marks the host dead.
+        calls, pc_calls = [], []
+
+        class R:
+            def __init__(self, rc, out=""):
+                self.returncode, self.stdout, self.stderr = rc, out, ""
+
+        def fake_runner(cmd, inp=None, timeout=90):
+            pc_calls.append(cmd[0])
+            if cmd[0] == "ssh" and inp:
+                if "sys.stdout.buffer.write" in inp:
+                    m = re.search(r"seek\((\d+)\)", inp)
+                    n = re.search(r"read\((\d+)\)", inp)
+                    start = int(m.group(1)); length = int(n.group(1))
+                    return R(0, b"abc"[start:start + length])
+                return R(0, "OK C:\\Temp\\qqmedia-x.bin 3")
+            return R(0)
+
+        env = unittest.mock.patch.dict(
+            os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                         "QQ_MEDIA_PC_HOST": "user@test-pc",
+                         "QQ_MEDIA_PC_STAGGER_SECS": "0"})
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "x.jpg")
+            with env:
+                out = qf.download_attachment(
+                    "https://multimedia.nt.qq.com.cn/download?x=1",
+                    dest, opener=self.flaky_opener(calls),
+                    pc_runner=fake_runner)
+            self.assertEqual(out, dest)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"abc")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            qf._direct_breaker_state("multimedia.nt.qq.com.cn"),
+            "open")
 
 
 class PcFallbackTests(BreakerIsolatedTests):
@@ -420,12 +464,13 @@ class DirectBreakerTests(BreakerIsolatedTests):
             dest = os.path.join(td, "x.jpg")
             direct_calls, pc_calls = [], []
             with self.env():
-                # First download: direct fails twice, PC saves it.
+                # First download: direct races PC and fails, PC
+                # saves it (one direct attempt inside the race).
                 qf.download_attachment(
                     self.URL, dest,
                     opener=self.dead_opener(direct_calls),
                     pc_runner=self.pc_runner_for(dest, pc_calls))
-                self.assertEqual(len(direct_calls), 2)
+                self.assertEqual(len(direct_calls), 1)
                 self.assertEqual(
                     qf._direct_breaker_state(self.HOST), "open")
                 # Second download: PC-first, direct never touched.
@@ -1446,10 +1491,16 @@ class RaceDownloadTests(BreakerIsolatedTests):
                 qf._direct_breaker_state(self.HOST), "closed")
 
     def test_healthy_direct_never_touches_pc(self):
+        # Race-first routing: the PC racer waits out the stagger
+        # and stands down when direct has already won.
         with tempfile.TemporaryDirectory() as td:
             dest = os.path.join(td, "x.jpg")
             pc_calls = []
-            with self.env():
+            env = unittest.mock.patch.dict(
+                os.environ, {"HTTPS_PROXY": "http://u:p@proxy:3128",
+                             "QQ_MEDIA_PC_HOST": "user@test-pc",
+                             "QQ_MEDIA_PC_STAGGER_SECS": "60"})
+            with env:
                 out = qf.download_attachment(
                     self.URL, dest, opener=self.ok_opener(),
                     pc_runner=self.pc_runner_for(pc_calls))
@@ -1907,3 +1958,42 @@ class IpDirectTests(unittest.TestCase):
                                  resolver=lambda h: ips)
             with open(dest, "rb") as f:
                 self.assertEqual(f.read(), b"wave2")
+
+    def test_wave_timeout_capped_and_next_wave_runs(self):
+        seen_timeouts = []
+
+        def connector(ip, host, timeout):
+            seen_timeouts.append(timeout)
+            if ip != "10.0.0.6":
+                raise TimeoutError("edge stalled")
+            return FakeSock(self.ok200(b"wave2"))
+
+        ips = [f"10.0.0.{i}" for i in range(1, 7)]
+        with tempfile.TemporaryDirectory() as td:
+            _, dest = self.fetch(td, connector,
+                                 resolver=lambda h: ips)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"wave2")
+        # Every per-IP socket timeout respects the wave cap, and
+        # the second wave still ran after the first stalled out.
+        self.assertTrue(seen_timeouts)
+        self.assertTrue(all(t <= qf._IP_WAVE_CAP
+                            for t in seen_timeouts))
+        self.assertGreater(len(seen_timeouts), qf._IP_RACE_MAX)
+
+    def test_ip_failure_logs_per_ip_detail(self):
+        def connector(ip, host, timeout):
+            raise TimeoutError("edge stalled")
+
+        logs = []
+        orig_log = qf.log
+        qf.log = logs.append
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(TimeoutError):
+                    self.fetch(td, connector)
+        finally:
+            qf.log = orig_log
+        joined = "\n".join(logs)
+        self.assertIn("media ip direct failed", joined)
+        self.assertIn("1.1.1.1:TimeoutError", joined)
