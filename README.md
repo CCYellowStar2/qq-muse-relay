@@ -2,35 +2,44 @@
 
 **中文** | [English](README_EN.md)
 
-> QQ 官方机器人 ↔ Muse 中继：前端常驻收发，回复由 Muse 本体生成，实测 3–8 秒。
-> QQ official bot ↔ Muse relay: an always-on front receives and sends, Muse itself writes every reply — 3–8 s measured.
+> QQ 官方机器人 ↔ Muse 中继：前端与 Muse 同机直连，回复由 Muse 本体生成。热状态闲聊约 12 秒、冷启动约 25 秒（端到端实测，见 [docs/latency.md](docs/latency.md)）。
+> QQ official bot ↔ Muse relay: front and Muse on the same machine, Muse itself writes every reply — ~12 s warm, ~25 s cold, end to end (see [docs/latency_EN.md](docs/latency_EN.md)).
 
-把 **QQ 官方机器人**接到 **Muse**：一台常驻服务器只负责收发消息（前端），回复全部由 Muse 本体生成（大脑），保留它的记忆、目标和工具。
+把 **QQ 官方机器人**接到 **Muse**：一个常驻前端只负责收发消息，回复全部由 Muse 本体生成（大脑），保留它的记忆、目标和工具。前端可以直接跑在 Muse 云电脑上（现行实测部署），也可以放在一台独立服务器上经 SSH 与 Muse 通信。
 
 - 前端只用 Python 标准库，没有第三方依赖。
 - 走 QQ 官方开放平台 API v2，不用 OneBot 小号，也不逆向 Muse 协议。
 - 消息不丢、不重发、不串号。
-- 实测从入队到 QQ 发送完成约 **3–8 秒**（见 [docs/latency.md](docs/latency.md) / [English](docs/latency_EN.md)）。
+- 端到端实测（真实流量）：热状态闲聊约 **12 秒**、冷启动约 **25 秒**、引用动图看图回复约 32 秒（见 [docs/latency.md](docs/latency.md) / [English](docs/latency_EN.md)）。
 
 ```
-        前端服务器（常驻、固定 IP）                       Muse VM（大脑）
+路径 A（自用推荐，现行实测）：前端与 Muse 同机
+ ┌──────────────────────────────────────────────────────────────┐
+ │ Muse 云电脑                                                  │
+ │  front/qq_front.py（常驻）                                    │
+ │    QQ 网关 WebSocket：心跳/Resume/重连                        │
+ │    收到消息 → inbox/<key>.json（附件后台异步下载）            │
+ │  hook 巡检队列 → 唤醒 Muse worker（消息正文随唤醒参数带入）  │
+ │  worker 生成回复 → 本地发送脚本 → outbox/ → 被动回复发回 QQ   │
+ └──────────────────────────────────────────────────────────────┘
+   自用/沙箱免固定 IP 与 IP 白名单；云电脑冻结的数秒空档靠 Resume 补投
+
+路径 B：前端放独立服务器（固定 IP），Muse 经 SSH 拉消息、推回复
+        前端服务器（常驻、固定 IP）              Muse VM（大脑）
  ┌──────────────────────────────────────┐        ┌──────────────────────────────┐
- │ front/qq_front.py  (systemd)          │        │ Muse                         │
- │   QQ 网关 WebSocket：心跳/Resume/重连 │        │  hook：长轮询等新消息 → 唤醒 │
+ │ front/qq_front.py  (systemd)          │        │  hook：长轮询等新消息 → 唤醒 │
  │   收到消息 → inbox/<key>.json         │◀─ssh──│  muse_client/fetch_inbox.py  │
  │   outbox/ 有回复 → 被动回复发回 QQ    │◀─ssh──│  muse_client/send_reply.py   │
- │                                       │        │  （图片等媒体先推到前端）    │
- │ tools/inbox_wait.py  长轮询认领助手   │        └──────────────────────────────┘
- └──────────────────────────────────────┘
+ └──────────────────────────────────────┘        └──────────────────────────────┘
 ```
 
 ## 为什么这样拆
 
 | 关注点 | 做法 |
 |---|---|
-| QQ 要求出口 IP 白名单、长连接常驻 | 前端放在固定 IP 的常驻服务器上，用 systemd 托管 |
+| QQ 网关需要长连接常驻 | 前端直接跑在 Muse 云电脑上，systemd 或保活巡检托管；自用/沙箱免固定 IP 与 IP 白名单，正式上线再按平台要求补白名单。也可以放固定 IP 服务器（路径 B） |
 | 回复质量要靠 Muse 的记忆和工具 | 前端从不调用任何 LLM，只排队、只发送 |
-| Muse 无法长期占着一条连接 | Muse 通过 SSH 拉消息、推回复。前端不开任何入站端口，Muse 也不需要公网地址 |
+| Muse 无法长期占着一条连接 | 同机部署时 hook 巡检本地队列唤醒 worker；分机部署时 Muse 通过 SSH 拉消息、推回复。前端不开任何入站端口，Muse 也不需要公网地址 |
 
 ## 特性
 
@@ -47,6 +56,9 @@
   - 平台自带的识别结果会变成一段「[语音转写] …」文字。
   - 优先下载 WAV 格式。
 - 可选发件人白名单（`QQ_ALLOWED_OPENIDS`）。
+- 媒体先入队、后台异步下载：消息不等附件下完就入队唤醒 worker，回执不被下载阻塞；下载走直连与备用出口竞速，先到先用。
+- 动图自动拆帧：按画面变化动态选帧拼成带时间标签的拼图，worker 一眼看完动作（`muse_side/qq-relay-frames.py`）。
+- 干活回执：预计超过约 20 秒的任务（画图、做视频、查资料）worker 先发一句「收到」再开工，纯文字闲聊不打扰；前端 60 秒兜底补发。
 
 **发回复**
 - 用被动回复：带原消息的 `msg_id`。
@@ -71,11 +83,14 @@
   - 任一线程死掉或卡住，进程主动退出，由 systemd 重启。
   - systemd 看门狗兜底主线程本身卡死的情况。
 - 每条回复的结果文件都带分段耗时，`tools/qq_latency_report.py` 可以直接出表。
+- 发送层重试：worker 侧发送脚本失败后固定 5 秒重试、最多 12 次（平台按 `msg_id`+`msg_seq` 去重，不会重复发）；webp 图片自动转 PNG。
+- 生成交接不断线：图片/视频生成是后台异步任务，启动前先写接力状态文件，生成交回后的新轮先读它续做；等待超过 180 秒无结果自动重下达一次。
+- 热守候：worker 回完后守候 20 分钟，期间再 @ 走热路径（约 12 秒），超时转冷启动（约 25 秒）。
 
 ## 目录
 
 ```
-front/qq_front.py          QQ 前端（运行在前端服务器）
+front/qq_front.py          QQ 前端（与 Muse 同机，或运行在前端服务器）
 relay_common.py            队列格式与原子读写（两端共用）
 tools/inbox_wait.py        长轮询认领助手（由 Muse 通过 ssh 调用，运行在前端服务器）
 tools/qq_latency_report.py 延迟报表
@@ -83,7 +98,7 @@ tools/setup-qq-env.sh      交互式写入 AppID/AppSecret（0600）
 muse_client/               Muse 侧脚本：fetch_inbox.py / send_reply.py / relay.py
 muse_side/                 Muse hook 与指令模板（见该目录 README）
 systemd/                   qq-front.service 与 env 示例
-tests/                     离线单元测试（117 个，无需网络）
+tests/                     离线单元测试（225 个，无需网络）
 CONTRACT.md                Muse worker 必须遵守的规则（英文版 CONTRACT_EN.md）
 docs/latency.md            延迟实测与分段方法（英文版 latency_EN.md）
 ```
@@ -93,10 +108,23 @@ docs/latency.md            延迟实测与分段方法（英文版 latency_EN.md
 ### 1. QQ 开放平台
 
 1. 在 [q.qq.com](https://q.qq.com) 创建机器人，拿到 AppID 和 AppSecret。
-2. 开发设置 → IP 白名单：填前端服务器的**出口 IP**。
+2. 开发设置 → IP 白名单：自用/沙箱可跳过；正式上线时填前端的**出口 IP**。
 3. 未上线前机器人只对沙箱成员可用。先把自己加进沙箱，在私聊里测试。
 
-### 2. 前端服务器（Linux，Python 3.9+）
+### 2A. 路径 A：前端与 Muse 同机（自用推荐，现行实测）
+
+把仓库放到 Muse 云电脑上，前端常驻收发，消息落盘后由 hook 唤醒 Muse worker 直接回复，不需要额外服务器、不需要固定 IP：
+
+```bash
+git clone https://github.com/<you>/qq-muse-relay.git ~/workspace/qq-muse-relay
+FRONT_HOME=~/.qq-relay-data ~/workspace/qq-muse-relay/tools/setup-qq-env.sh   # 写 qq-bot.env（0600）
+# 前端常驻（或用保活巡检托管：健康文件超 90 秒未刷新即重启前端）
+FRONT_HOME=~/.qq-relay-data python3 ~/workspace/qq-muse-relay/front/qq_front.py
+```
+
+hook 与 worker 指令模板见 [`muse_side/`](muse_side/)：巡检脚本发现新 burst 就唤醒 worker，消息正文随唤醒参数带入；worker 用 `muse_side/qq-relay-send.py` 本地发送。每个私聊、每个群聊有独立场景对话记录，长期记忆跨场景共享。
+
+### 2B. 路径 B：前端服务器（Linux，Python 3.9+）
 
 ```bash
 sudo useradd -m qqfront && sudo -iu qqfront
@@ -112,7 +140,7 @@ journalctl -u qq-front -f       # 应看到 "gateway session ready"
 
 你的 openid 可以这样获取：先不开白名单，给机器人发一条消息并让 Muse 回复，然后在 `~/messaging-front/outbox/sent/` 里那条回复的 `reply.user_openid` 字段中就能看到。Muse 拉到的消息文件里，`sender.id` 也是同一个值。
 
-### 3. Muse 侧
+### 3. Muse 侧（路径 B；路径 A 见 muse_side/ 模板）
 
 1. 在 Muse VM 上生成一把**专用** SSH key，把公钥加到前端服务器 `qqfront` 用户的 `authorized_keys`。
    - 建议加上 `restrict` 等限制。
