@@ -63,11 +63,83 @@ def fmt(v):
     return "   -  " if v is None else f"{v:6.1f}"
 
 
+WORK_EVENTS = {"gen_wait_video", "gen_wait_image", "media_wait",
+               "media_wait_done", "frames_start", "frames_done", "ack"}
+
+
+def timing_cycles(path):
+    """Pair timing.log events into wake->sent cycles.
+
+    Segments: startup wake->gen_start, gen gen_start->send_call,
+    send send_call->sent, total wake->sent. A cycle touching media /
+    video / frames / ack events is "work", not hot chat.
+    """
+    cycles, cur = [], None
+    try:
+        lines = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return cycles
+    with lines:
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                ts = float(parts[0])
+            except ValueError:
+                continue
+            ev = parts[1]
+            if ev == "wake":
+                cur = {"wake": ts, "work": False}
+            elif cur is None:
+                continue
+            elif ev in WORK_EVENTS:
+                cur["work"] = True
+            elif ev in ("gen_start", "send_call", "sent"):
+                cur.setdefault(ev, ts)
+                if ev == "sent":
+                    def d(a, b):
+                        return (cur[b] - cur[a]
+                                if a in cur and b in cur else None)
+                    cycles.append({
+                        "startup": d("wake", "gen_start"),
+                        "gen": d("gen_start", "send_call"),
+                        "send": d("send_call", "sent"),
+                        "total": d("wake", "sent"),
+                        "work": cur["work"]})
+                    cur = None
+    return cycles
+
+
+def timing_summary(path, last):
+    cycles = timing_cycles(path)[-last:]
+    if not cycles:
+        return []
+    out = [f"timing.log cycles (last {len(cycles)}):"]
+    for key in ("startup", "gen", "send", "total"):
+        vals = [c[key] for c in cycles if c[key] is not None]
+        if vals:
+            out.append(f"  {key}: n={len(vals)} "
+                       f"median={statistics.median(vals):.1f}s "
+                       f"min={min(vals):.1f}s max={max(vals):.1f}s")
+    hot = [c["total"] for c in cycles
+           if not c["work"] and c["total"] is not None]
+    if hot:
+        out.append(f"  hot-chat total: n={len(hot)} "
+                   f"median={statistics.median(hot):.1f}s "
+                   f"max={max(hot):.1f}s")
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=os.environ.get(
         "FRONT_HOME", os.path.expanduser("~/messaging-front")))
     ap.add_argument("--last", type=int, default=20)
+    ap.add_argument("--timing-log", default=os.environ.get(
+        "RELAY_TIMING_LOG",
+        os.path.expanduser("~/messaging-relay/timing.log")))
+    ap.add_argument("--no-timing", action="store_true")
     a = ap.parse_args(argv)
     rs = rows(a.base)[-a.last:]
     print("created_at           ok    muse   push outbox    api "
@@ -81,6 +153,9 @@ def main(argv=None):
         if vals:
             print(f"{key}: n={len(vals)} median={statistics.median(vals):.1f}s "
                   f"min={min(vals):.1f}s max={max(vals):.1f}s")
+    if not a.no_timing:
+        for line in timing_summary(a.timing_log, a.last):
+            print(line)
     return 0
 
 

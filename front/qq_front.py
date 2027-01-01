@@ -187,6 +187,29 @@ OUTBOX_MEDIA_KEEP_DAYS = float(os.environ.get("QQ_OUTBOX_MEDIA_KEEP_DAYS",
 ALLOWED_OPENIDS = frozenset(
     s.strip() for s in os.environ.get("QQ_ALLOWED_OPENIDS", "").split(",")
     if s.strip())
+# Backlog notice (owner decision 2027-01-02): when the oldest queued
+# burst ages past the threshold with no recent worker activity, send
+# ONE proactive C2C notice to the owner (never to a group) so a VM
+# freeze / stuck worker is not silent. Pure script, zero tokens.
+# QQ_OWNER_OPENID unset = feature off.
+OWNER_OPENID = os.environ.get("QQ_OWNER_OPENID", "").strip()
+BACKLOG_THRESHOLD_SECS = float(
+    os.environ.get("QQ_BACKLOG_THRESHOLD_SECS", "300"))
+BACKLOG_COOLDOWN_SECS = float(
+    os.environ.get("QQ_BACKLOG_COOLDOWN_SECS", "1800"))
+BACKLOG_WORKER_QUIET_SECS = float(
+    os.environ.get("QQ_BACKLOG_WORKER_QUIET_SECS", "180"))
+BACKLOG_STATE_PATH = os.path.join(STATE_DIR, "qq-backlog-notice.json")
+RELAY_TIMING_LOG = os.environ.get(
+    "RELAY_TIMING_LOG", os.path.expanduser("~/messaging-relay/timing.log"))
+RELAY_QUEUE_DIRS = tuple(
+    d for d in os.environ.get(
+        "QQ_RELAY_QUEUE_DIRS",
+        os.pathsep.join([
+            INBOX_DIR,
+            os.path.expanduser("~/messaging-relay/inbox"),
+            os.path.expanduser("~/messaging-relay/processing"),
+        ])).split(os.pathsep) if d)
 
 
 def log(msg):
@@ -234,11 +257,13 @@ def load_credentials(path=None):
     env = load_env_file(path)
     # The allowlist may live in the env file (binding writes it there);
     # process env wins when both are set.
-    global ALLOWED_OPENIDS
+    global ALLOWED_OPENIDS, OWNER_OPENID
     if not ALLOWED_OPENIDS and env.get("QQ_ALLOWED_OPENIDS"):
         ALLOWED_OPENIDS = frozenset(
             s.strip() for s in env["QQ_ALLOWED_OPENIDS"].split(",")
             if s.strip())
+    if not OWNER_OPENID and env.get("QQ_OWNER_OPENID"):
+        OWNER_OPENID = env["QQ_OWNER_OPENID"].strip()
     app_id = env.get("QQ_APP_ID", "")
     secret = env.get("QQ_APP_SECRET", "")
     if not app_id or not secret:
@@ -3207,6 +3232,142 @@ def acquire_instance_lock():
     return True
 
 
+# Worker-activity events in timing.log (same liveness list as
+# muse_side/qq-relay-watch.sh; keep the two in sync).
+WORKER_ACTIVITY_EVENTS = frozenset({
+    "gen_start", "gen_wait_video", "gen_wait_image", "relay_read",
+    "frames_start", "frames_done", "media_wait", "media_wait_done",
+    "send_call", "pushed", "ack"})
+
+
+def _iso_to_epoch(raw):
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(raw).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def backlog_status(queue_dirs):
+    """(count, oldest_epoch, oldest_key) over queued burst files."""
+    count, oldest, oldest_key = 0, None, None
+    for d in queue_dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            if not n.endswith(".json"):
+                continue
+            p = os.path.join(d, n)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            ts = st.st_mtime
+            try:
+                burst = rc.load_json(p)
+                enq = _iso_to_epoch(burst.get("enqueued_at")
+                                    or burst.get("first_received_at"))
+                if enq is not None:
+                    ts = min(ts, enq)
+            except Exception:
+                pass
+            count += 1
+            if oldest is None or ts < oldest:
+                oldest, oldest_key = ts, n
+    return count, oldest, oldest_key
+
+
+def last_worker_activity(timing_log):
+    """Epoch of the newest worker-activity line, or None."""
+    last = None
+    try:
+        with open(timing_log, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] in WORKER_ACTIVITY_EVENTS:
+                    try:
+                        last = float(parts[0])
+                    except ValueError:
+                        continue
+    except OSError:
+        return None
+    return last
+
+
+def backlog_notice_check(now=None, queue_dirs=None, state_path=None,
+                         timing_log=None, owner=None, outbox_dir=None,
+                         threshold=None, cooldown=None, quiet=None):
+    """Send at most one proactive owner notice per backlog episode.
+
+    Returns "notified" / "reset" / None. State (episode key +
+    last-notified epoch) persists in state_path; the episode resets
+    when the queue drains, and cooldown bounds repeat notices across
+    episodes. Only ever targets the owner's C2C, never a group.
+    """
+    now = time.time() if now is None else now
+    queue_dirs = RELAY_QUEUE_DIRS if queue_dirs is None else queue_dirs
+    state_path = BACKLOG_STATE_PATH if state_path is None else state_path
+    timing_log = RELAY_TIMING_LOG if timing_log is None else timing_log
+    owner = OWNER_OPENID if owner is None else owner
+    outbox_dir = OUTBOX_DIR if outbox_dir is None else outbox_dir
+    threshold = BACKLOG_THRESHOLD_SECS if threshold is None else threshold
+    cooldown = BACKLOG_COOLDOWN_SECS if cooldown is None else cooldown
+    quiet = BACKLOG_WORKER_QUIET_SECS if quiet is None else quiet
+    if not owner or threshold <= 0:
+        return None
+    try:
+        state = rc.load_json(state_path)
+        if not isinstance(state, dict):
+            state = {}
+    except Exception:
+        state = {}
+    count, oldest, oldest_key = backlog_status(queue_dirs)
+    if count == 0:
+        if state.get("episode_key"):
+            state.pop("episode_key", None)
+            state.pop("notified_at", None)
+            os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+            rc.atomic_write_json(state_path, state)
+            return "reset"
+        return None
+    if oldest is None or now - oldest < threshold:
+        return None
+    if state.get("episode_key") == oldest_key and state.get("notified_at"):
+        return None
+    last_notified = state.get("last_notified_at") or 0
+    if now - last_notified < cooldown:
+        return None
+    activity = last_worker_activity(timing_log)
+    if activity is not None and now - activity < quiet:
+        return None
+    age_min = max(1, int((now - oldest) // 60))
+    text = (f"收到啦，刚才有点卡，积压 {count} 条正在处理"
+            f"（最久一条等了约 {age_min} 分钟）🐳")
+    reply = {
+        "version": rc.FORMAT_VERSION, "channel": "qq",
+        "idempotency_key": f"backlog-{int(now)}-{oldest_key}",
+        "reply": {"target": "user", "user_openid": owner,
+                  "api_path": f"/v2/users/{owner}/messages"},
+        "bubbles": [{"type": "text", "text": text}],
+        "created_at": rc.now_iso(now), "active": True,
+    }
+    rc.validate_outbox(reply)
+    os.makedirs(outbox_dir, exist_ok=True)
+    name = rc.burst_filename("qq", reply["idempotency_key"])
+    rc.atomic_write_json(os.path.join(outbox_dir, name), reply)
+    state.update({"episode_key": oldest_key, "notified_at": now,
+                  "last_notified_at": now})
+    os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+    rc.atomic_write_json(state_path, state)
+    log(f"QQ_FRONT: backlog notice queued (count={count} "
+        f"oldest_age={now - oldest:.0f}s)")
+    return "notified"
+
+
 def main():
     if not acquire_instance_lock():
         log("QQ_FRONT: another instance holds the instance lock; exiting")
@@ -3276,6 +3437,10 @@ def main():
             stop.set()
             os._exit(3)
         sd_notify("WATCHDOG=1")
+        try:
+            backlog_notice_check()
+        except Exception:
+            traceback.print_exc()
         if time.time() - last_prune > 3600:
             last_prune = time.time()
             n = prune_old_files(OUTBOX_MEDIA_DIR,
