@@ -85,7 +85,7 @@ Path B: front on a separate server (fixed IP), Muse pulls/pushes over SSH
   - The systemd watchdog covers a hang of the main thread itself.
 - Every reply's result file carries per-stage timings; `tools/qq_latency_report.py` turns them into a table.
 - Send-layer retries: the worker-side send script retries every 5 s, up to 12 times (the platform dedupes on `msg_id`+`msg_seq`, so nothing is delivered twice); webp images are transcoded to PNG automatically.
-- Generation handoff: image/video generation is a background async task, so the worker writes a relay-state file before starting; the follow-up round reads it and continues. No result within 180 s triggers one automatic resubmission.
+- Generation handoff: image generation is a background async task, so the worker writes a relay-state file before starting; the follow-up round reads it and continues, resubmitting once if nothing comes back within 180 s. Video generation is platform-restricted on the QQ event-wake route, so the worker only prepares (anchor keyframe + plot + relay state) and the main chat automatically delegates generation to the owner's other connected Muse; the finished clip is compressed and sent back to the original scene with no owner confirmation. A failed delegation is not retried automatically — the relay state is kept and the owner is told where it stuck.
 - Warm standby: after replying, the worker stays warm for 20 minutes — another @ in that window takes the ~12 s warm path instead of a ~25 s cold start.
 
 ## Layout
