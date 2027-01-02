@@ -339,18 +339,25 @@ class ShellTemplateTests(unittest.TestCase):
         self.assertTrue(hook["script_path"].endswith("qq-relay-watch.sh"))
 
 
-    def test_rule16_auto_dispatch_doulong(self):
+    def test_rule16_dual_mode(self):
         with open(os.path.join(ROOT, "muse_side", "qq-relay-prompt.txt"),
                   encoding="utf-8") as f:
             prompt = f.read()
+        # 双模式开关：模式文件 + 默认手动
+        self.assertIn("qq-video-mode", prompt)
+        self.assertIn("一律按 manual（单号手动确认，默认模式）", prompt)
+        # auto 分支
         self.assertIn("待主聊天自动派豆龙生成（全自动，不弹确认）", prompt)
-        self.assertIn("任务标识（qqv-", prompt)
         self.assertIn("好了自动发回本群", prompt)
+        # manual 分支
+        self.assertIn("待主聊天一键确认", prompt)
+        self.assertIn("去主聊天点一下确认", prompt)
+        # 共用备料
+        self.assertIn("任务标识（qqv-", prompt)
+        self.assertIn("模式（auto/manual", prompt)
         self.assertIn("不要进热守候", prompt)
         self.assertIn("非主人要视频：不备料", prompt)
-        self.assertNotIn("去主聊天点一下确认", prompt)
-        self.assertNotIn("弹确认选项", prompt)
-        self.assertNotIn("待主聊天一键确认", prompt)
+        # 内部标识不得进会公开同步的 prompt
         self.assertNotIn("27f9d150", prompt)
 
 if __name__ == "__main__":
