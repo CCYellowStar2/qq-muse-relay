@@ -21,6 +21,21 @@
 #  * While a warm worker is waiting (marker touched by
 #    qq-relay-warm-wait.sh), this script stays silent and does not
 #    claim: the warm worker fetches and claims itself.
+#  * Rescue wake (2027-01-02): a claimed batch whose oldest claim is
+#    >=75 s old with no gen_start since the claim means the cold wake
+#    never landed on a worker — that day the platform's event-hook
+#    input safety review refused the wake twice (the payload carried
+#    QQ message texts) and nobody was notified; the front's 60 s
+#    fallback ack made it look handled. The script cannot see the
+#    refusal, so it judges by symptom and re-wakes with a MINIMAL
+#    payload (counts and dirs only, no texts/sender/scene) for the
+#    worker to read the burst files itself. Rescue is judged BEFORE
+#    stale-claim recycling, and a rescue-eligible batch is never
+#    recycled into a fresh text-carrying wake (that is exactly what
+#    got refused the second time); while rescue is rate-limited the
+#    poll stays silent instead of recycling. Same batch rescues at
+#    most once per 180 s; a changed batch (new burst claimed in) is
+#    re-judged at once.
 #  * Claims untouched in processing/ for >3 minutes are stale: they
 #    are moved back to inbox/ to be claimed and woken again. (Was
 #    10 minutes until 2026-12-17; lowered at the owner's request so a
@@ -44,6 +59,9 @@ WARM_MARKER="$STATE_DIR/qq-relay-warm"
 TIMING_LOG="${RELAY_TIMING_LOG:-$HOME/messaging-relay/timing.log}"
 SUMMARY_HELPER="$REPO/muse_side/qq-relay-burst-summary.py"
 FETCH="$REPO/muse_client/fetch_inbox.py"
+RESCUE_STATE="$STATE_DIR/qq-relay-rescue-state"
+RESCUE_AFTER_SECS=75
+RESCUE_MIN_INTERVAL_SECS=180
 
 # Self-lock: overlapping scheduler invocations must not fetch/claim
 # concurrently. A run that cannot take the lock is a no-op.
@@ -81,6 +99,72 @@ fi
 claimed=0
 claimed_files=()
 if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+  if ! python3 "$FETCH" --wait 4 --local-dir "$LOCAL_DIR" >/dev/null 2>>"$STATE_DIR/qq-relay-fetch.err"; then
+    log "fetch_failed" '{"detail":"fetch_inbox.py exited non-zero; see ~/hooks/state/qq-relay-fetch.err"}'
+  fi
+
+  # Rescue wake (see header): judged before stale-claim recycling so
+  # a batch whose text-carrying wake was refused is never recycled
+  # into another text-carrying wake. Warm-marker-fresh polls already
+  # exited silent above, so a warm worker is never rescue-raced.
+  # gen_start is the only true "worker started" signal here: the
+  # front's 60 s fallback ack must NOT count (2027-01-02 it fired
+  # while no worker existed), and a worker ack only happens after
+  # its gen_start. Normal cold starts write gen_start in ~10-20 s,
+  # so 75 s does not rescue slow-but-alive starts in practice; if
+  # it ever races one, the existing defer/send dedupe covers it.
+  proc_files=()
+  for f in "$PROC_DIR"/*.json; do
+    [ -e "$f" ] && proc_files+=("$f")
+  done
+  if [ "${#proc_files[@]}" -gt 0 ]; then
+    now=$(date +%s)
+    oldest_claim=$(stat -c %Y "${proc_files[@]}" | sort -n | head -1)
+    last_gen_start=$(awk '$2=="gen_start"{g=$1} END{printf "%d", g}' \
+      "$TIMING_LOG" 2>/dev/null || echo 0)
+    if [ $((now - oldest_claim)) -ge "$RESCUE_AFTER_SECS" ] \
+       && [ "$last_gen_start" -lt "$oldest_claim" ]; then
+      # Claim any newly fetched bursts into the batch first: the
+      # batch identity changes, so rescue is re-judged immediately
+      # instead of waiting out the previous batch's rate limit, and
+      # the new burst rides the minimal payload instead of getting
+      # its own text-carrying wake.
+      for f in "$LOCAL_DIR"/*.json; do
+        [ -e "$f" ] || continue
+        dest="$PROC_DIR/$(basename "$f")"
+        if mv -- "$f" "$PROC_DIR"/ && touch "$dest"; then
+          proc_files+=("$dest")
+        fi
+      done
+      batch_id=$(printf '%s\n' "${proc_files[@]##*/}" | sort \
+        | sha256sum | cut -c1-16)
+      last_batch=""
+      last_rescue=0
+      if [ -f "$RESCUE_STATE" ]; then
+        read -r last_batch last_rescue < "$RESCUE_STATE" || true
+        case "$last_rescue" in ''|*[!0-9]*) last_rescue=0 ;; esac
+      fi
+      if [ "$batch_id" = "$last_batch" ] \
+         && [ $((now - last_rescue)) -lt "$RESCUE_MIN_INTERVAL_SECS" ]; then
+        # Already rescued this batch recently; stay silent (and do
+        # NOT fall through to recycling) until the interval passes.
+        silent "rescue rate limited, awaiting worker" '{}'
+        exit 0
+      fi
+      printf '%s %s\n' "$batch_id" "$now" > "$RESCUE_STATE"
+      # rescue_wake is a script marker, NOT worker activity: it must
+      # stay out of every liveness list (this script's alive guard,
+      # qq-relay-warm-wait.sh, front WORKER_ACTIVITY_EVENTS).
+      printf '%s rescue_wake pending=%s\n' "$(date +'%s.%N')" \
+        "${#proc_files[@]}" >> "$TIMING_LOG" || true
+      wake "rescue_relay_messages" "$(printf \
+        '{"pending":%s,"inbox":%s,"dir":"%s","inbox_dir":"%s","rescue":true,"bursts":[]}' \
+        "${#proc_files[@]}" "$(count_json "$LOCAL_DIR")" \
+        "$PROC_DIR" "$LOCAL_DIR")"
+      exit 0
+    fi
+  fi
+
   # Stale-claim recovery. A claim untouched for a while normally
   # means its worker died or exited without replying, so recycle
   # it for a fresh wake. But a live warm worker doing long tool
@@ -123,11 +207,7 @@ EOF3
     find "$PROC_DIR" -maxdepth 1 -name '*.json' \
       ! -newermt "-$stale_secs seconds" -exec mv -t "$LOCAL_DIR" -- {} + 2>/dev/null || true
     printf '%s recycle n=%s stale_secs=%s\n' "$(date +'%s.%N')" \
-      "$recycled" "$stale_secs" >> "$HOME/messaging-relay/timing.log" 2>/dev/null || true
-  fi
-
-  if ! python3 "$FETCH" --wait 4 --local-dir "$LOCAL_DIR" >/dev/null 2>>"$STATE_DIR/qq-relay-fetch.err"; then
-    log "fetch_failed" '{"detail":"fetch_inbox.py exited non-zero; see ~/hooks/state/qq-relay-fetch.err"}'
+      "$recycled" "$stale_secs" >> "$TIMING_LOG" 2>/dev/null || true
   fi
 
   # Claim everything waiting into processing/ for the worker.

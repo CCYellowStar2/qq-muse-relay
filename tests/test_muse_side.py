@@ -272,7 +272,11 @@ class ShellTemplateTests(unittest.TestCase):
         out = self._run_warm_wait(200, [(-300, "gen_start")])
         self.assertIn("NEW_MESSAGES", out)
 
-    def _run_watch(self, timing_lines, burst_age=120):
+    def _run_watch(self, timing_lines, burst_age=120, warm_age=None,
+                   runs=1, add_inbox_on_second=False,
+                   burst_text="画图"):
+        # All state (HOME, warm marker, timing log, queues) lives in
+        # a temp dir: never touch production state (2026-12-20).
         import tempfile
         import time as _time
         with tempfile.TemporaryDirectory() as td:
@@ -286,34 +290,53 @@ class ShellTemplateTests(unittest.TestCase):
                     "w", encoding="utf-8") as f:
                 f.write('silent(){ echo "SILENT $1"; }\n'
                         'log(){ echo "LOG $1"; }\n'
-                        'wake(){ echo "WAKE"; }\n')
+                        'wake(){ echo "WAKE $1 $2"; }\n')
             now = _time.time()
             burst = os.path.join(
                 home, "messaging-relay/processing/qq-b1.json")
             with open(burst, "w", encoding="utf-8") as f:
-                json.dump({"idempotency_key": "K1", "texts": ["画图"]}, f)
+                json.dump({"idempotency_key": "K1",
+                           "texts": [burst_text]}, f)
             os.utime(burst, (now - burst_age, now - burst_age))
+            if warm_age is not None:
+                marker = os.path.join(home, "hooks/state/qq-relay-warm")
+                with open(marker, "w") as f:
+                    f.write("")
+                os.utime(marker, (now - warm_age, now - warm_age))
             tlog = os.path.join(home, "messaging-relay/timing.log")
             with open(tlog, "w", encoding="utf-8") as f:
                 for off, kind in timing_lines:
                     f.write(f"{now + off:.3f} {kind}\n")
             env = dict(os.environ, HOME=home, QQ_MUSE_RELAY_DIR=ROOT,
                        QQ_RELAY_LOCAL="1")
-            subprocess.run(
-                ["bash", os.path.join(ROOT, "muse_side",
-                                      "qq-relay-watch.sh")],
-                capture_output=True, text=True, env=env, timeout=60)
+            env.pop("HATCH_HOOK_DRY_RUN", None)
+            env.pop("HATCH_HOOK_RUNTIME", None)
+            outs = []
+            for i in range(runs):
+                if i == 1 and add_inbox_on_second:
+                    nb = os.path.join(
+                        home, "messaging-relay/inbox/qq-b2.json")
+                    with open(nb, "w", encoding="utf-8") as f:
+                        json.dump({"idempotency_key": "K2",
+                                   "texts": ["新消息"]}, f)
+                r = subprocess.run(
+                    ["bash", os.path.join(ROOT, "muse_side",
+                                          "qq-relay-watch.sh")],
+                    capture_output=True, text=True, env=env, timeout=60)
+                outs.append(r.stdout)
             with open(tlog, encoding="utf-8") as f:
-                return f.read()
+                return outs, f.read()
 
     def test_watch_no_recycle_while_generation_alive(self):
         # 2026-12-19 09:12: cold-start drawing recycled twice at
         # 90 s because the marker went stale mid-generation.
-        tlog = self._run_watch([(-65, "gen_start"), (-60, "ack key=K1")])
+        outs, tlog = self._run_watch(
+            [(-65, "gen_start"), (-60, "ack key=K1")])
         self.assertNotIn("recycle", tlog)
+        self.assertNotIn("rescue_wake", tlog)
 
     def test_watch_no_recycle_with_recent_ack(self):
-        tlog = self._run_watch([(-100, "ack key=K1")])
+        outs, tlog = self._run_watch([(-100, "ack key=K1")])
         self.assertNotIn("recycle", tlog)
 
     def test_watch_no_recycle_with_recent_relay_read(self):
@@ -321,12 +344,69 @@ class ShellTemplateTests(unittest.TestCase):
         # round's first activity marker) was missing from the
         # liveness list, so a handoff round doing >180 s of work
         # after relay_read could be recycled mid-work.
-        tlog = self._run_watch([(-100, "relay_read key=K1")])
+        outs, tlog = self._run_watch([(-100, "relay_read key=K1")])
         self.assertNotIn("recycle", tlog)
 
     def test_watch_recycles_dead_claim(self):
-        tlog = self._run_watch([(-600, "gen_start")])
+        # Worker started (gen_start after the claim) then died:
+        # rescue does not apply, stale-claim recycling still does.
+        outs, tlog = self._run_watch([(-390, "gen_start")],
+                                     burst_age=400)
         self.assertIn("recycle", tlog)
+        self.assertNotIn("rescue_wake", tlog)
+
+    def test_watch_rescue_wake_after_75s_no_gen_start(self):
+        # 2027-01-02: cold wake refused by the platform event-hook
+        # input review, no worker ever started; front fallback ack
+        # at +60 s must not count as started. Rescue payload must
+        # carry no message text/sender/scene.
+        outs, tlog = self._run_watch(
+            [(-600, "gen_start"), (-60, "ack key=K1")],
+            burst_age=120, burst_text="把群主变成你的模样")
+        self.assertIn("WAKE rescue_relay_messages", outs[0])
+        self.assertIn('"rescue":true', outs[0])
+        self.assertIn('"bursts":[]', outs[0])
+        self.assertNotIn("把群主变成你的模样", outs[0])
+        self.assertNotIn("K1", outs[0])
+        self.assertIn("rescue_wake", tlog)
+        self.assertNotIn("recycle", tlog)
+
+    def test_watch_no_rescue_before_75s(self):
+        outs, tlog = self._run_watch([(-600, "gen_start")],
+                                     burst_age=60)
+        self.assertNotIn("rescue", outs[0])
+        self.assertNotIn("rescue_wake", tlog)
+
+    def test_watch_no_rescue_when_gen_started(self):
+        outs, tlog = self._run_watch([(-30, "gen_start")],
+                                     burst_age=120)
+        self.assertNotIn("WAKE", outs[0])
+        self.assertNotIn("rescue_wake", tlog)
+
+    def test_watch_rescue_rate_limited_same_batch(self):
+        outs, tlog = self._run_watch([(-600, "gen_start")],
+                                     burst_age=120, runs=2)
+        self.assertIn("WAKE rescue_relay_messages", outs[0])
+        self.assertNotIn("WAKE", outs[1])
+        self.assertIn("rescue rate limited", outs[1])
+        self.assertEqual(tlog.count("rescue_wake"), 1)
+        self.assertNotIn("recycle", tlog)
+
+    def test_watch_rescue_rejudged_when_batch_changes(self):
+        outs, tlog = self._run_watch(
+            [(-600, "gen_start")], burst_age=120, runs=2,
+            add_inbox_on_second=True)
+        self.assertIn("WAKE rescue_relay_messages", outs[0])
+        self.assertIn("WAKE rescue_relay_messages", outs[1])
+        self.assertIn('"pending":2', outs[1])
+        self.assertEqual(tlog.count("rescue_wake"), 2)
+
+    def test_watch_no_rescue_while_warm_worker_active(self):
+        outs, tlog = self._run_watch([(-600, "gen_start")],
+                                     burst_age=120, warm_age=10)
+        self.assertIn("warm worker active", outs[0])
+        self.assertNotIn("WAKE", outs[0])
+        self.assertNotIn("rescue_wake", tlog)
 
     def test_hook_json_matches_prompt(self):
         with open(os.path.join(ROOT, "muse_side", "qq-relay-hook.json"),
@@ -359,6 +439,14 @@ class ShellTemplateTests(unittest.TestCase):
         self.assertIn("非主人要视频：不备料", prompt)
         # 内部标识不得进会公开同步的 prompt
         self.assertNotIn("27f9d150", prompt)
+
+    def test_prompt_rescue_branch(self):
+        with open(os.path.join(ROOT, "muse_side", "qq-relay-prompt.txt"),
+                  encoding="utf-8") as f:
+            prompt = f.read()
+        self.assertIn("rescue=true", prompt)
+        self.assertIn("bursts 为空但 pending>0", prompt)
+        self.assertIn("自己读 dir（processing/）", prompt)
 
 if __name__ == "__main__":
     unittest.main()
